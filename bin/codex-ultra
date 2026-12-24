@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Keep the Codex terminal intact while the workflow monitor is open.
+set -euo pipefail
+
+if [[ ! -t 0 || ! -t 1 ]]; then
+  echo 'codex-ultra needs an interactive terminal. Use codex-workflow for scripts.' >&2
+  exit 2
+fi
+for tool in tmux codex codex-workflow; do
+  if ! command -v "$tool" >/dev/null; then
+    echo "codex-ultra requires $tool on PATH." >&2
+    exit 127
+  fi
+done
+
+project=$PWD
+profile=
+custom_instructions=false
+args=("$@")
+for ((i=0; i<${#args[@]}; i++)); do
+  arg=${args[i]}
+  override=
+  case "$arg" in
+    --) break ;;
+    -C|--cd) i=$((i+1)); project=${args[i]:-} ;;
+    --cd=*) project=${arg#--cd=} ;;
+    -C*) project=${arg#-C}; project=${project#=} ;;
+    -p|--profile) i=$((i+1)); profile=${args[i]:-} ;;
+    --profile=*) profile=${arg#--profile=} ;;
+    -p*) profile=${arg#-p}; profile=${profile#=} ;;
+    -c|--config) i=$((i+1)); override=${args[i]:-} ;;
+    -c*|--config=*) override=$arg ;;
+  esac
+  if [[ $override == *developer_instructions*=* ]]; then custom_instructions=true; fi
+done
+if [[ ! -d "$project" ]]; then
+  echo 'codex-ultra needs a valid directory for -C / --cd.' >&2
+  exit 2
+fi
+export CODEX_ULTRA_PROJECT
+CODEX_ULTRA_PROJECT=$(CDPATH= cd -- "$project" && pwd -P)
+export CODEX_ULTRA_SESSION=1
+
+# A CLI override would replace existing developer instructions. Keep those intact.
+config=${CODEX_HOME:-"$HOME/.codex"}
+configs=("$config/config.toml" /etc/codex/config.toml)
+if [[ -z $profile ]]; then configs+=("$config/codex-ultra.config.toml"); fi
+if [[ -n $profile && $profile != */* ]]; then configs+=("$config/$profile.config.toml"); fi
+ancestor=$CODEX_ULTRA_PROJECT
+while [[ $ancestor != / ]]; do
+  configs+=("$ancestor/.codex/config.toml")
+  ancestor=$(dirname "$ancestor")
+done
+for file in "${configs[@]}"; do
+  if [[ -f $file ]] && grep -Eq '^[^#]*developer_instructions[^=]*=' "$file"; then
+    custom_instructions=true
+    break
+  fi
+done
+if [[ -z $profile && -f "$config/codex-ultra.config.toml" ]]; then
+  set -- --profile codex-ultra "$@"
+else
+  set -- -c 'model="gpt-6.2-sol"' -c 'model_reasoning_effort="high"' "$@"
+fi
+if [[ $custom_instructions == false ]]; then
+  guidance='In this codex-ultra session, check `codex-workflow ultracode status --short` in the launch directory at the start of each substantive user task. When ON, use the codex-dynamic-workflows skill and run codex-workflow ask --json with the task passed as a single literal argument after -- for complex parallel work. Add --design for design and decision-making tasks to use Astra 6.3 xhigh. Verify findings and finish requested changes yourself. Skip workflows for simple, sensitive or restricted tasks or when the user requests it. F6 shows workflows and F7 changes mode. Respect existing permissions. Never start a nested workflow from a workflow agent.'
+  set -- -c "developer_instructions='$guidance'" "$@"
+else
+  export CODEX_ULTRA_MANUAL=" · manual ask"
+  echo 'Keeping your developer instructions. Invoke $codex-dynamic-workflows explicitly for workflow routing.' >&2
+fi
+
+# A private server avoids loading or changing the user's tmux bindings and sessions.
+runtime=$(mktemp -d /tmp/codex-ultra.XXXXXXXX)
+socket=$runtime/socket
+cleanup() {
+  if [[ -S $socket ]]; then tmux -S "$socket" kill-server 2>/dev/null || :; fi
+  for file in "$runtime"/{exit,tmux.conf,socket}; do
+    if [[ -e $file ]]; then unlink "$file" 2>/dev/null || :; fi
+  done
+  rmdir "$runtime" 2>/dev/null || :
+}
+trap cleanup EXIT
+unset TMUX TMUX_PANE
+cat > "$runtime/tmux.conf" <<'TMUX_CONFIG'
+set -s escape-time 10
+set -g prefix None
+set -g default-terminal tmux-256color
+set -g status-interval 3
+set -g status-style "fg=#faf9f5,bg=#252320"
+set -g status-format[0] '#[fg=#cc785c,bold] F6 #[fg=#faf9f5,nobold]Workflows    #[fg=#cc785c,bold]F7 #[fg=#faf9f5,nobold]Ultracode #[fg=#5db8a6,bold]#(cd -- "$CODEX_ULTRA_PROJECT" && codex-workflow ultracode status --short --progress)#{CODEX_ULTRA_MANUAL}  #[fg=#c4bcb5,nobold]/ultracode'
+bind-key -n F6 display-popup -B -E -w 100% -h 100% 'cd -- "$CODEX_ULTRA_PROJECT" && exec codex-workflow tui'
+bind-key -n F7 run-shell 'cd -- "$CODEX_ULTRA_PROJECT" && codex-workflow ultracode toggle >/dev/null && tmux refresh-client -S'
+
+# C/r returns the first matching screen row, using one-based numbering.
+# A bare alias ends at column 12 after the two-cell prompt marker.
+# Editing the leading slash preserves the rest of the input in Codex.
+set -g @ultracode-token '#{&&:#{==:#{cursor_x},12},#{==:#{C/r:^[›»] /ultracode *$},#{e|+:#{cursor_y},1}}}'
+set -g @ultracode-task '#{&&:#{e|>=:#{cursor_x},13},#{==:#{C/r:^[›»] /ultracode +[^ ].*$},#{e|+:#{cursor_y},1}}}'
+bind-key -n Space if-shell -F '#{E:@ultracode-token}' { send-keys Home DC '$' End Space } { send-keys Space }
+bind-key -n Tab if-shell -F '#{E:@ultracode-token}' { send-keys Home DC '$' End Space } { send-keys Tab }
+bind-key -n Enter if-shell -F '#{E:@ultracode-token}' {
+  send-keys Home DC '$' End Space
+} {
+  if-shell -F '#{E:@ultracode-task}' { send-keys Home DC '$' End Enter } { send-keys Enter }
+}
+TMUX_CONFIG
+
+# Quote argv for Bash so even a literal ";" argument is never interpreted as a tmux command.
+printf -v command_line '%q ' codex "$@"
+status=0
+tmux -S "$socket" -f "$runtime/tmux.conf" new-session -s codex -- /bin/bash -c \
+  "$command_line; echo \$? > '$runtime/exit'" || status=$?
+if [[ -r $runtime/exit ]]; then read -r status < "$runtime/exit"; fi
+exit "$status"

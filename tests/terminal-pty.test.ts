@@ -1,0 +1,114 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
+
+const CLI = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+const WRAPPER = `
+set -e
+stty rows 28 cols 80
+saved_tty=$(stty -g)
+"$WORKFLOW_PTY_NODE" "$WORKFLOW_PTY_CLI" tui
+if [ "$saved_tty" != "$(stty -g)" ]; then
+  echo 'The panel did not restore terminal settings' >&2
+  exit 1
+fi
+`;
+const F7 = "\x1b[18~";
+const F6 = "\x1b[17~";
+const LEFT = "\x1b[D";
+const PAINT_START = "\x1b[H";
+const PAINT_END = "\x1b[J";
+const TASK = "pty keyboard probe";
+
+test("the built TUI handles keyboard input and restores its terminal", { timeout: 30_000 }, async t => {
+  const version = spawnSync("script", ["--version"], { encoding: "utf8", timeout: 2_000 });
+  if (version.status !== 0 || !version.stdout?.includes("util-linux")) {
+    t.skip("util-linux script is unavailable");
+    return;
+  }
+
+  const cwd = await mkdtemp(path.join(tmpdir(), "workflow-terminal-pty-"));
+  const child = spawn("script", ["-qefc", WRAPPER, "/dev/null"], {
+    cwd,
+    env: {
+      ...process.env,
+      SHELL: "/bin/sh",
+      TERM: "xterm-256color",
+      NO_COLOR: "1",
+      CODEX_WORKFLOW_HOME: path.join(cwd, "workflow-home"),
+      CODEX_WORKFLOW_FAKE_AGENT: "1",
+      WORKFLOW_PTY_NODE: process.execPath,
+      WORKFLOW_PTY_CLI: CLI,
+    },
+    timeout: 25_000,
+  });
+  let output = "";
+  let diagnostics = "";
+  let exited = false;
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => { output += chunk; });
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => { diagnostics += chunk; });
+  child.on("error", error => { diagnostics += `${error.message}\n`; });
+  child.stdin.on("error", error => { diagnostics += `${error.message}\n`; });
+  const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
+    child.once("close", (code, signal) => {
+      exited = true;
+      resolve({ code, signal });
+    });
+  });
+  t.after(async () => {
+    if (!exited) child.kill();
+    await closed;
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  const log = () => `${diagnostics}\n${stripVTControlCharacters(output).slice(-4_000)}`;
+  async function expectFrame(description: string, expected: (frame: string) => boolean, keys?: string) {
+    const start = keys === undefined ? 0 : output.length;
+    if (keys !== undefined) child.stdin.write(keys);
+    // Each assertion needs a complete redraw emitted after the corresponding input.
+    const deadline = Date.now() + 8_000;
+    while (!exited && Date.now() < deadline) {
+      const frames = output.slice(start).split(PAINT_START).slice(1);
+      for (const frame of frames) {
+        const end = frame.indexOf(PAINT_END);
+        if (end !== -1 && expected(stripVTControlCharacters(frame.slice(0, end)))) return;
+      }
+      await delay(20);
+    }
+    assert.fail(`${exited ? "Panel exited" : "Timed out"} waiting for ${description}\n${log()}`);
+  }
+
+  const modeOff = (frame: string) => /\bultracode\s+off\b/i.test(frame);
+  const modeOn = (frame: string) => /\bultracode\s+on\b/i.test(frame);
+  await expectFrame("initial Ultracode state", modeOff);
+  await expectFrame("F7 to enable Ultracode", modeOn, F7);
+  await expectFrame("F7 to disable Ultracode", modeOff, F7);
+
+  await expectFrame("ask confirmation", frame => frame.includes(TASK) && /\by\s*\/\s*n\b/i.test(frame), `n${TASK}\r`);
+  const tree = (frame: string) => frame.includes("1/1") &&
+    frame.split("\n").some(line => line.includes(TASK) && /\bcompleted\b/i.test(line));
+  await expectFrame("the fake ask to finish", tree, "y");
+  await expectFrame("the ask result", frame => frame.includes("fake:") &&
+    frame.includes(`"task": "${TASK}"`), "o");
+  await expectFrame("Left to return to the run tree", tree, LEFT);
+  await expectFrame("Left to return to run history", frame => new RegExp(`›[^\n]*${TASK}`).test(frame), LEFT);
+  await expectFrame("Enter to reopen the selected run", tree, "\r");
+
+  child.stdin.write(F6);
+  assert.deepEqual(await closed, { code: 0, signal: null }, log());
+  for (const [enable, restore] of [
+    ["\x1b[?1049h", "\x1b[?1049l"], // Alternate screen
+    ["\x1b[?25l", "\x1b[?25h"],     // Cursor visibility
+    ["\x1b[?2004h", "\x1b[?2004l"], // Bracketed paste
+  ] as const) {
+    const entered = output.indexOf(enable);
+    assert.ok(entered !== -1, `Missing terminal setup ${JSON.stringify(enable)}`);
+    assert.ok(output.lastIndexOf(restore) > entered, `Missing terminal cleanup ${JSON.stringify(restore)}`);
+  }
+});

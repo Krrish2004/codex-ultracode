@@ -1,0 +1,19 @@
+---
+name: ultracode
+description: Run a one-off Ultracode investigation, design review, implementation, or verification from any Codex chat. Also use for Ultracode controls, project preferences, replay, and the offline demo.
+---
+
+# Ultracode
+
+Use this user-level skill directly in the current Codex chat. Work from the intended project directory and use the installed executable at `"$HOME/.local/bin/codex-workflow"`. The launcher is optional. An explicit `$ultracode` invocation selects parallel work for the task without changing any saved preference. Never start a workflow from one of its agents.
+
+- Investigate or verify with `"$HOME/.local/bin/codex-workflow" ask --mode ultra --json -- "task"`. Pass the user's task as one safely quoted argument. Scope the prompt and exclude secrets. Add `--design` for design or decision work. Routine investigation uses GPT-6.2-Sol high. Planning, design and decision tasks, verification and synthesis use GPT-6.3-Astra xhigh. With `--design`, direct answers and fallback questions also use Astra.
+- Honor the user's `--max-agents` cap. Parallel questions accept 4 to 64 and default to 6. `--size small|medium|large|unrestricted` guides the adaptive planner. Its default is medium. The call cap still applies.
+- For requested code edits, inspect project instructions and checkout state first. In a clean, supported Git checkout, run `"$HOME/.local/bin/codex-workflow" implement --json -- "task"` to prepare a patch in detached worktrees. Add `--check '["command","argument"]'` only for a trusted, authorized check. It runs the specified executable on the host against generated changes in the private integration worktree before independent review. It inherits host access and environment with `GIT_*` variables removed. The runner invokes the executable directly. Choose a shell as the executable only when shell syntax is explicitly authorized. Inspect the actual patch and the check result. Run `"$HOME/.local/bin/codex-workflow" apply RUN_ID` after review for authorized edits from the original clean checkout. Run relevant project checks. For a dirty checkout or a project without Git, use read-only investigation and complete authorized edits in this chat while preserving existing changes.
+- For the offline demo use `"$HOME/.local/bin/codex-workflow" demo --json`. For preferences use `"$HOME/.local/bin/codex-workflow" ultracode status|on|off|toggle`. For history and results use `"$HOME/.local/bin/codex-workflow" runs --json` and `"$HOME/.local/bin/codex-workflow" show RUN_ID --json`.
+- For live controls use `pause`, `continue`, or `cancel` followed by the run ID. Use `stop-agent RUN_ID INDEX` or `restart-agent RUN_ID INDEX` for an individual active agent. Use `resume RUN_ID --snapshot --json` when replay should use the saved script and `save RUN_ID NAME --user` to register a reusable user workflow. Omit `--user` for project registration. Implementation runs require a fresh `implement` invocation after interruption and cannot be saved or have agents individually restarted.
+- Use `"$HOME/.local/bin/codex-workflow" tui` in a terminal. The `codex-ultra` launcher adds **F6** for the workflow panel and **F7** for the project switch. In the panel, **n** opens the question editor, **Tab** selects design work, and **F8** cycles 6, 12, 24 and 64 calls when Ultracode is on. Press **?** for help.
+
+Review scripts and configs before running them. They execute as local code. Check the exit status, `stats.failures`, the actual result and any missing steps. Report the run ID, evidence and gaps. State whether agents were simulated. Inspect relevant project evidence before relying on agent conclusions. For a question about the skill itself, explain it directly. If the skill name is the entire request, ask which task to perform.
+
+The full guide is at `~/.local/share/codex-dynamic-workflows/docs/ultracode.md`.

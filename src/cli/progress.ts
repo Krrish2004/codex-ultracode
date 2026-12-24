@@ -1,0 +1,137 @@
+import type { WorkflowProgressEvent } from "../types.js";
+
+export type ProgressMode = "pretty" | "plain" | "silent";
+
+const ANSI = {
+  reset: "\x1b[0m",
+  bold: "\x1b[1m",
+  dim: "\x1b[2m",
+  red: "\x1b[31m",
+  green: "\x1b[32m",
+  yellow: "\x1b[33m",
+  cyan: "\x1b[36m",
+};
+
+/**
+ * Streams workflow progress to a stream (stderr by default). On a TTY it keeps a single transient
+ * "running …" status line at the bottom and prints permanent lines above it; otherwise it falls
+ * back to plain prefixed lines. `silent` suppresses everything (used with `--json`).
+ */
+export class ProgressRenderer {
+  /**
+   * Keys of agents currently running. A Set (not a counter) because the runtime re-emits `started`
+   * for the same agent when its backend/sessionId arrive — counting events would double-count one
+   * agent. The web viewer dedupes by the same key, so this keeps CLI and UI in agreement.
+   */
+  private readonly runningKeys = new Set<string>();
+  private completed = 0;
+  private failed = 0;
+  private statusActive = false;
+  /** Phases already given a header — so a phase carried only on agent `{phase}` options is shown once. */
+  private readonly seenPhases = new Set<string>();
+  private readonly color: boolean;
+
+  constructor(
+    private readonly mode: ProgressMode,
+    private readonly stream: NodeJS.WriteStream = process.stderr,
+  ) {
+    this.color = mode === "pretty" && stream.isTTY === true && !process.env.NO_COLOR;
+  }
+
+  handle = (event: WorkflowProgressEvent): void => {
+    if (this.mode === "silent") return;
+    switch (event.type) {
+      case "phase":
+        // An explicit phase() call always prints (so loop-style workflows show each re-entry).
+        this.printPhaseHeader(event.title);
+        break;
+      case "log":
+        this.print(this.paint(`  ${event.message}`, "dim"));
+        break;
+      case "agent":
+        this.handleAgent(event);
+        break;
+    }
+  };
+
+  private printPhaseHeader(title: string): void {
+    this.print("");
+    this.print(this.paint(`▸ ${title}`, "bold"));
+    this.seenPhases.add(title);
+  }
+
+  private handleAgent(event: Extract<WorkflowProgressEvent, { type: "agent" }>): void {
+    // Phases set via an agent's `{phase}` option (inside parallel()/pipeline(), where phase() would
+    // race) never emit a phase event — surface them here, once, so the header tracks real progress
+    // instead of being stuck on the last phase() call.
+    if (event.phase && !this.seenPhases.has(event.phase)) this.printPhaseHeader(event.phase);
+
+    const key = agentKey(event);
+
+    if (event.state === "started") {
+      this.runningKeys.add(key); // Set dedupes the runtime's repeated 'started' for the same agent.
+      this.renderStatus(event.label);
+      return;
+    }
+
+    // Terminal state: drop it from the running set. Cached agents were never added (they go straight
+    // to a terminal event without 'started'), so this is a no-op for them — correctly never counted.
+    this.runningKeys.delete(key);
+    if (event.state === "failed") {
+      this.failed++;
+      this.print(`  ${this.paint("✗", "red")} ${event.label}${event.error ? this.paint(` — ${event.error}`, "dim") : ""}`);
+    } else if (event.state === "cached") {
+      this.completed++;
+      this.print(`  ${this.paint("◆", "cyan")} ${event.label} ${this.paint("(cached)", "dim")}`);
+    } else {
+      this.completed++;
+      this.print(`  ${this.paint("✓", "green")} ${event.label}`);
+    }
+    this.renderStatus();
+  }
+
+  /** Clears the transient status line so a final result can be printed cleanly. */
+  finish(): void {
+    this.clearStatus();
+  }
+
+  private renderStatus(current?: string): void {
+    if (!this.color) return; // Only the TTY pretty mode shows a transient line.
+    if (this.runningKeys.size <= 0) {
+      this.clearStatus();
+      return;
+    }
+    const label = current ? `: ${current}` : "";
+    const text = `⟳ running ${this.runningKeys.size} agent(s)${label}`;
+    // Truncate to the terminal width so a long label can't wrap onto extra rows — \r\x1b[K only
+    // clears the last row, so a wrapped line would leave stale fragments behind on redraw.
+    const width = (this.stream.columns ?? 80) - 1;
+    const truncated = width > 0 && text.length > width ? `${text.slice(0, Math.max(0, width - 1))}…` : text;
+    this.stream.write(`\r\x1b[K${ANSI.dim}${truncated}${ANSI.reset}`);
+    this.statusActive = true;
+  }
+
+  private clearStatus(): void {
+    if (this.statusActive) {
+      this.stream.write("\r\x1b[K");
+      this.statusActive = false;
+    }
+  }
+
+  private print(line: string): void {
+    if (this.statusActive) this.stream.write("\r\x1b[K");
+    this.stream.write(`${line}\n`);
+    this.statusActive = false;
+    this.renderStatus();
+  }
+
+  private paint(text: string, style: keyof typeof ANSI): string {
+    if (!this.color) return text;
+    return `${ANSI[style]}${text}${ANSI.reset}`;
+  }
+}
+
+/** Stable identity for a progress agent: its journal cache key, with a label/phase/index fallback. */
+function agentKey(event: Extract<WorkflowProgressEvent, { type: "agent" }>): string {
+  return event.key ?? `${event.phase ?? ""} ${event.label} ${event.index ?? ""}`;
+}

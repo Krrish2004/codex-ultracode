@@ -1,0 +1,116 @@
+# Ultracode for Codex
+
+## Use it in Codex
+
+Start a new session with `codex-ultra`. At an empty Codex prompt, type `/ultracode` and press **Space** to insert `$ultracode`. **Tab** and **Enter** also expand the command when it is typed on its own. Type your task and press **Enter** to submit it. This invokes Ultracode for one task. Use **F7** to toggle the saved project preference.
+
+In a regular Codex chat or an existing session, type `$ultracode` followed by the task directly. The user-level skill is installed in `~/.codex/skills/ultracode/` and runs `~/.local/bin/codex-workflow` from the intended project directory.
+
+```text
+$ultracode Trace how retries propagate through this project and verify the answer.
+$ultracode Compare two designs for the retry queue. Use at most 12 agent calls.
+```
+
+Use the installed executable from the project directory or supply `--cwd`. The examples use its full path so they also work when it is off your PATH. A one-off invocation leaves the saved project preference as it was.
+
+```bash
+"$HOME/.local/bin/codex-workflow" ask --mode ultra --json -- "Trace how retries propagate through this project"
+"$HOME/.local/bin/codex-workflow" ask --mode ultra --design --size large --max-agents 12 -- "Compare two designs for the retry queue"
+"$HOME/.local/bin/codex-workflow" demo --json
+```
+
+`ask` uses read-only Codex agents with network access and web search disabled. Real calls use your local Codex login and count toward usage. The offline demo simulates five agents. With the project preference off, plain `ask` uses one agent. `--mode direct` and `--mode ultra` override the preference for a single question. Use `codex-workflow ultracode on|off|status|toggle` to manage the preference for a Git working tree or a directory outside Git.
+
+## How parallel questions run
+
+The planner proposes named phases with tasks and dependencies. The runner validates the plan and can start independent tasks together as their prerequisites finish, including tasks in different phases. If a prerequisite returns no evidence, the runner skips dependent tasks and reports the gap. An unusable plan falls back to scoped questions. A reviewer cross-checks the findings and can request a targeted evidence follow-up when the budget allows. The final answer identifies gaps.
+
+Routine investigation uses GPT-6.2-Sol at high effort. Planning, design and decision tasks, verification, and synthesis use GPT-6.3-Astra at xhigh. `--design` asks the planner to address design decisions explicitly and uses Astra for direct answers and fallback questions. Adaptive plans still route each role by its task kind.
+
+`--size` gives the planner a target for the total calls in an Ultracode question. The default is `medium`, and the hard call cap still applies.
+
+| Value | Advisory target |
+| --- | --- |
+| `small` | Up to 4 calls |
+| `medium` | Up to 9 calls |
+| `large` | Up to 49 calls |
+| `unrestricted` | The planner gets no advisory target |
+
+`--max-agents` is the hard cap for a parallel question, from 4 to 64, with a default of 6. The plan reserves one call each for planning, verification and synthesis. The default concurrency for questions is 3.
+
+## Panel and controls
+
+Open `codex-workflow tui [RUN_ID]` in a terminal. The optional `codex-ultra` launcher adds a project-scoped panel and status bar through a private tmux session. Use `codex-ultra -C /path/to/project` to launch in a specific project. The launcher uses `~/.codex/codex-ultra.config.toml` when it is installed and you did not select a profile. Automatic routing is guided by instructions to the interactive agent. Sessions with custom developer instructions use explicit skill or CLI requests.
+
+| Key | Action |
+| --- | --- |
+| **F6** | Open the panel from the launcher or close the panel. Active runs continue. |
+| **F7** or **u** | Toggle Ultracode for this project. Use F7 in the question editor or launcher. |
+| **n**, **Tab**, **F8**, **Enter** | Open the question editor, switch the question between regular and design work, cycle the Ultracode call limit through 6, 12, 24 and 64, then review the question before launching. Confirm with **y**. |
+| **↑** / **↓**, **j** / **k**, **Enter** / **→**, **Esc** / **←** | Navigate, inspect a row or phase, and go back. |
+| **[** / **]** | Show the previous or next visible agent from agent details. |
+| **o**, **l**, **f**, **?** | Show result and inputs, show logs, filter by status, or show help. |
+| **p** | Pause dispatch or continue. In-flight agents can finish while paused. |
+| **x** or **r** on an active agent | Request a stop or restart from the tree or agent details, then confirm. |
+| **x** on a phase | Request cancellation of the active run, then confirm. |
+| **r** on a finished run, or on a phase of an interrupted run | Request replay from the journal, then confirm. Use the CLI to replay the saved snapshot specifically. |
+| **s**, **d**, **q** | Save an eligible completed run as a project workflow, start the offline demo from history, or close the panel. |
+
+From the CLI, use `runs --json` to find a run and `show RUN_ID --json` to inspect it. Run controls take the run ID. Individual controls also take the active agent's positive index from the run view.
+
+```bash
+"$HOME/.local/bin/codex-workflow" pause RUN_ID
+"$HOME/.local/bin/codex-workflow" continue RUN_ID
+"$HOME/.local/bin/codex-workflow" stop-agent RUN_ID 2
+"$HOME/.local/bin/codex-workflow" restart-agent RUN_ID 2
+"$HOME/.local/bin/codex-workflow" cancel RUN_ID
+```
+
+Inspect the result, reported failures and missing evidence before relying on a completed run.
+
+## Replay and save workflows
+
+```bash
+"$HOME/.local/bin/codex-workflow" resume RUN_ID --snapshot --json
+"$HOME/.local/bin/codex-workflow" save RUN_ID retry-review
+"$HOME/.local/bin/codex-workflow" save RUN_ID shared-retry-review --user
+"$HOME/.local/bin/codex-workflow" run shared-retry-review \
+  --config "$HOME/.local/share/codex-dynamic-workflows/workflows/readonly.config.mjs" \
+  --args '{"task":"Review retry behavior","ultra":true}' --json
+```
+
+By default, `resume` resolves the original registered name or script path. `--snapshot` uses the script saved with the run. Replay uses saved arguments and limits unless overridden. When the original record has ordered agent calls, the matching completed prefix can be reused. At the first missing, unfinished, or changed call, the remaining suffix runs again. Older records can fall back to key-based reuse. Replay is best-effort and runs the script again, including code outside agent calls. It can read changed project files or provider configuration. Run it in the original project.
+
+`save` copies the saved script under a new name in the current project's `.claude/workflows/`. With `--user` it registers in `~/.claude/workflows/` for reuse across projects. Choose an unused name in that scope. A saved script runs with the arguments and provider configuration for its new invocation. Inspect scripts and configs before running them. Bun executes them as local code with your permissions.
+
+## Implement in temporary worktrees
+
+```bash
+"$HOME/.local/bin/codex-workflow" implement --check '["npm","test"]' --json -- "Fix retry cancellation"
+"$HOME/.local/bin/codex-workflow" show RUN_ID --json
+"$HOME/.local/bin/codex-workflow" apply RUN_ID
+```
+
+Start from a clean Git checkout with a committed HEAD and all tracked files visible. The built-in worktree path supports regular files. Repositories with tracked symlinks or submodules require another implementation path. `implement` creates detached temporary worktrees for planning, each writer, and integration review. The planner assigns up to three tasks with disjoint exact file paths. The runner checks the writers' actual diffs against those assignments and integrates their changes in a separate checkout. `--design` uses Astra for writers as well as planners and reviewers. `--max-agents` accepts 3 through 64 and defaults to 6. One repair and a second review are possible within the call budget.
+
+Use `--check` only for a trusted executable authorized to run against generated changes. Pass its executable and arguments as a JSON array. The runner executes it on the host in the private integration worktree before the independent reviewer sees the patch. It inherits the host process’s access and environment, with `GIT_*` variables removed. The runner starts the specified executable directly. To use shell syntax, explicitly choose a shell as the executable. The check runs once per review with a two-minute timeout and must succeed while leaving the integrated patch intact. The run returns a path to the approved patch and check evidence, if supplied. Review the actual patch and result before applying. `apply` requires the original clean Git checkout at the same base commit and verifies patch integrity. It writes unstaged changes.
+
+For an interrupted implementation, start a fresh `implement` run. Implementation runs cannot use `resume`, `save`, or individual agent restart. The dedicated implementation command fails when its Git staging cannot proceed. Generic custom-script worktree isolation can fall back to the original working directory if a detached checkout cannot be created.
+
+## Attribution and evidence
+
+Ultracode is an independently implemented user-level Codex skill and terminal runner inspired by Claude Code Dynamic Workflows. The optional launcher provides a tmux overlay and a project preference. Stock Codex has no native toggle for this integration. The bundled read-only workflow uses local project scope and a six-call default. [Anthropic's Dynamic Workflows documentation](https://code.claude.com/docs/en/workflows).
+
+The saved records from three Claude Code sessions show phase overlap, per-agent errors in completed runs, and mixed cached and fresh work. [Sanitized session analysis](claude-run-evidence.md).
+
+The local Claude Code 2.1.353 executable's `.bun` section starts at decimal file offset 85,835,776 and spans 238,477,281 bytes according to REA's objdump evidence `ev_e8556b6ad5d0f7c1bb1e77fb02b4aed9f45fc36d3e37e0fd3f2fdd78c7cab8b9`. Static clues in the embedded bundle include the following decimal file offsets.
+
+| Offsets | Indication |
+| --- | --- |
+| 107280861–107281376 | Positional journal matching and invalidation of the remaining suffix |
+| 107278158–107278317 | Output budget exhaustion while in-flight work can finish |
+| 107289035 | Concurrency range of 1–256 |
+| 112532660, 112532720, 112532766 | Advisory plan sizes under 5, 10 and 50 |
+| 101799336, 101865926 | Per-agent retry and skip |
+
+REA parsed a budget helper at offsets 107285017–107285266 under evidence ID `ev_a0b3230302468e5c54e8bd54da7b95a3292cb21502307215c656b4cc2dce98a5`. These observations are static clues. Runtime branch behavior remains unverified. The local Ultracode changes use independently written code.
