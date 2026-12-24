@@ -4,6 +4,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import ts from "typescript";
 import { WorkflowInputError } from "../errors.js";
+import { EFFORT_LEVELS, type UsagePricing } from "../types.js";
 
 /**
  * Provider config: a TS/JS file that `export default`s a {@link ProvidersConfig}. It names a set of
@@ -26,7 +27,11 @@ export interface ProviderDef {
   agentTimeoutMs?: number;
   /** Extra system instructions prepended to every agent prompt for this provider (all backends). */
   baseInstructions?: string;
+  /** USD per million tokens. Lets runs report cost. */
+  pricing?: UsagePricing;
   // codex-only
+  /** MCP servers agents may use. `false` allows none and a list allows only those named. */
+  mcp?: boolean | string[];
   sandbox?: string;
   approval?: string;
   reasoning?: string;
@@ -79,11 +84,13 @@ const BACKENDS: ProviderBackend[] = ["codex", "gemini", "pi"];
 export const PI_API_SHAPES = ["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"];
 export const SANDBOX_MODES = ["read-only", "workspace-write", "danger-full-access"];
 export const APPROVAL_MODES = ["never", "on-request", "on-failure", "untrusted"];
-export const REASONING_EFFORTS = ["minimal", "low", "medium", "high", "xhigh"];
+export const REASONING_EFFORTS: string[] = [...EFFORT_LEVELS];
+/** pi has no "max" level. */
+export const PI_THINKING_LEVELS = REASONING_EFFORTS.filter((level) => level !== "max");
 export const WEB_SEARCH_MODES = ["disabled", "cached", "live"];
-const COMMON_FIELDS = ["backend", "model", "models", "agentTimeoutMs", "baseInstructions"];
+const COMMON_FIELDS = ["backend", "model", "models", "agentTimeoutMs", "baseInstructions", "pricing"];
 const BACKEND_FIELDS: Record<ProviderBackend, string[]> = {
-  codex: ["sandbox", "approval", "reasoning", "webSearch", "networkAccess", "webSearchMode"],
+  codex: ["sandbox", "approval", "reasoning", "webSearch", "networkAccess", "webSearchMode", "mcp"],
   gemini: ["geminiCommand", "yolo", "args"],
   pi: ["baseUrl", "api", "piProvider", "apiKeyEnv", "thinking", "tools", "excludeTools", "noTools", "approve", "contextFiles", "piCommand", "args"],
 };
@@ -233,6 +240,11 @@ function validateProviderDef(name: string, raw: unknown, where: string): Provide
       throw new WorkflowInputError(`${where}: provider "${name}" field "${key}" must be a string`);
     }
   }
+  if (def.mcp !== undefined && typeof def.mcp !== "boolean" &&
+      !(Array.isArray(def.mcp) && def.mcp.every((item) => typeof item === "string"))) {
+    throw new WorkflowInputError(`${where}: provider "${name}" field "mcp" must be a boolean or an array of server names`);
+  }
+  if (def.pricing !== undefined) validatePricing(def.pricing, `${where}: provider "${name}"`);
   for (const key of STRING_ARRAY_FIELDS) {
     const value = def[key];
     if (value !== undefined && (!Array.isArray(value) || value.some((item) => typeof item !== "string"))) {
@@ -256,7 +268,7 @@ function validateProviderDef(name: string, raw: unknown, where: string): Provide
     assertEnumField(where, name, "reasoning", def.reasoning, REASONING_EFFORTS);
     assertEnumField(where, name, "webSearchMode", def.webSearchMode, WEB_SEARCH_MODES);
   } else if (backend === "pi") {
-    assertEnumField(where, name, "thinking", def.thinking, REASONING_EFFORTS);
+    assertEnumField(where, name, "thinking", def.thinking, PI_THINKING_LEVELS);
     if (def.baseUrl !== undefined && !def.model) {
       throw new WorkflowInputError(`${where}: provider "${name}" with \`baseUrl\` requires \`model\` (the model id sent to the endpoint)`);
     }
@@ -306,4 +318,13 @@ async function isFile(p: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+function validatePricing(raw: unknown, where: string): void {
+  const pricing = raw as Record<string, unknown> | null;
+  const valid = pricing && typeof pricing === "object" &&
+    ["input", "cachedInput", "output"].every((key) => typeof pricing[key] === "number") &&
+    Object.entries(pricing).every(([key, value]) => ["input", "cachedInput", "cacheWrite", "output"].includes(key) &&
+      typeof value === "number" && Number.isFinite(value) && value >= 0);
+  if (!valid) throw new WorkflowInputError(`${where} field "pricing" needs input, cachedInput and output in USD per million tokens`);
 }

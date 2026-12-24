@@ -86,6 +86,7 @@ export class WorkflowTaskManager {
             phases: result.phases,
             logs: result.logs,
             failures: result.failures,
+            usage: result.usage,
           },
         };
         task.status = "completed";

@@ -1,8 +1,17 @@
-import { Codex, type CodexOptions, type SandboxMode, type ThreadOptions } from "@openai/codex-sdk";
-import type { WorkflowAgentCall, WorkflowAgentMeta, WorkflowAgentRunner } from "../types.js";
-import { buildSubagentPrompt } from "./prompt.js";
-import { agentTimeoutError, DEFAULT_AGENT_TIMEOUT_MS, startAgentTimeout } from "./turn-control.js";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { Codex, type CodexOptions, type SandboxMode, type Thread, type ThreadOptions } from "@openai/codex-sdk";
+import type { AgentUsage, UsagePricing, WorkflowAgentCall, WorkflowAgentMeta, WorkflowAgentRunner } from "../types.js";
+import { priceUsage } from "../usage.js";
+import { configuredMcpServers, disabledMcpServers, narrowSandbox } from "./access.js";
+import { runCodexFork, type CodexTurn, type CodexUsage } from "./codex-fork.js";
+import { buildSubagentPrompt, repairPrompt, sharedPromptParts } from "./prompt.js";
+import { agentTimeoutError, DEFAULT_AGENT_TIMEOUT_MS, startAgentTimeout, type AgentTimeout } from "./turn-control.js";
 import { createDetachedWorktree } from "./worktree.js";
+
+type OnMeta = (meta: WorkflowAgentMeta) => void;
+type TurnOptions = NonNullable<Parameters<Thread["run"]>[1]>;
 
 const SESSION_CHECK_MS = 400;
 
@@ -22,6 +31,13 @@ export interface CodexSdkAgentRunnerOptions {
   baseInstructions?: string;
   /** Per-agent total-duration timeout in ms. Defaults to 15 min; set 0 to disable. */
   agentTimeoutMs?: number;
+  /** MCP servers this provider may use. `false` allows none. Defaults to all configured servers. */
+  mcp?: boolean | string[];
+  pricing?: UsagePricing;
+  /** Codex executable used for forking, which the SDK does not support. */
+  command?: string;
+  /** Overrides server discovery in tests. */
+  mcpServers?: string[];
 }
 
 /**
@@ -32,86 +48,192 @@ export interface CodexSdkAgentRunnerOptions {
  * runner/CLI layer instead so Claude workflows with hard-coded model names remain portable.
  */
 export class CodexSdkAgentRunner implements WorkflowAgentRunner {
-  private readonly codex: Codex;
+  private readonly clients = new Map<string, Codex>();
+  private servers: Promise<string[]> | undefined;
 
-  constructor(private readonly options: CodexSdkAgentRunnerOptions = {}) {
-    this.codex = options.codex ?? new Codex(options.codexOptions);
-  }
+  constructor(private readonly options: CodexSdkAgentRunnerOptions = {}) {}
 
-  async run(
-    call: WorkflowAgentCall,
-    signal?: AbortSignal,
-    onMeta?: (meta: WorkflowAgentMeta) => void,
-  ): Promise<unknown> {
+  async run(call: WorkflowAgentCall, signal?: AbortSignal, onMeta?: OnMeta): Promise<unknown> {
     onMeta?.({ backend: "codex" });
     const baseCwd = this.options.cwd ?? process.cwd();
     const worktree = call.options.isolation === "worktree" ? await createDetachedWorktree(baseCwd) : undefined;
-    const workingDirectory = worktree?.dir ?? baseCwd;
-
-    const timeoutMs = this.options.agentTimeoutMs ?? DEFAULT_AGENT_TIMEOUT_MS;
-    const timeout = startAgentTimeout(timeoutMs, signal);
-
     try {
-      const threadOptions: ThreadOptions = {
-        workingDirectory,
-        sandboxMode: this.options.sandboxMode ?? "workspace-write",
-        skipGitRepoCheck: this.options.skipGitRepoCheck ?? true,
-        approvalPolicy: this.options.approvalPolicy ?? "never",
-      };
-      const model = this.options.model;
-      if (model !== undefined) threadOptions.model = model;
-      if (this.options.networkAccessEnabled !== undefined) threadOptions.networkAccessEnabled = this.options.networkAccessEnabled;
-      if (this.options.webSearchMode !== undefined) threadOptions.webSearchMode = this.options.webSearchMode;
-      if (this.options.webSearchEnabled !== undefined) threadOptions.webSearchEnabled = this.options.webSearchEnabled;
-      if (this.options.modelReasoningEffort !== undefined) {
-        threadOptions.modelReasoningEffort = this.options.modelReasoningEffort;
-      }
-      if (this.options.additionalDirectories !== undefined) threadOptions.additionalDirectories = this.options.additionalDirectories;
-
-      const thread = this.codex.startThread(threadOptions);
-
-      const turnOptions: Parameters<typeof thread.run>[1] = {};
-      // Codex/OpenAI structured output requires a *strict* JSON Schema (every object must set
-      // additionalProperties:false and list all keys in `required`). Claude workflow schemas are
-      // looser, so transform before sending; optional fields become nullable in the strict copy, and
-      // the runtime still validates results against the original (looser) schema.
-      if (call.options.schema !== undefined) turnOptions.outputSchema = toStrictJsonSchema(call.options.schema);
-      if (timeout.signal !== undefined) turnOptions.signal = timeout.signal;
-
-      // The SDK publishes thread.id on thread.started, before run() resolves. Only
-      // check the local getter until it appears, then stop watching this turn.
-      let reported = false;
-      const reportSession = () => {
-        const sessionId = thread.id;
-        if (!sessionId || reported) return;
-        reported = true;
-        clearInterval(watch);
-        try {
-          onMeta?.({ sessionId });
-        } catch {
-          // A progress listener must not crash the timer or retry a paid turn.
-        }
-      };
-      const watch = onMeta ? setInterval(reportSession, SESSION_CHECK_MS).unref() : undefined;
-      let turn: Awaited<ReturnType<typeof thread.run>>;
-      try {
-        turn = await thread.run(buildPrompt(call, this.options.baseInstructions, Boolean(worktree)), turnOptions);
-      } catch (error) {
-        // A timeout aborts via our own controller (not the run-level signal) — surface a clear message
-        // so the runtime treats it as a retryable agent failure rather than a workflow cancellation.
-        if (timeout.timedOut()) throw agentTimeoutError(timeoutMs);
-        throw error;
-      } finally {
-        clearInterval(watch);
-        // Even immediate failures and short turns can have a rollout.
-        if (onMeta && !reported) reportSession();
-      }
-      if (typeof turn.usage?.output_tokens === "number") onMeta?.({ outputTokens: turn.usage.output_tokens });
+      const threadOptions = this.threadOptions(call, worktree?.dir ?? baseCwd);
+      const prompt = buildPrompt(call, this.options.baseInstructions, Boolean(worktree));
+      const turn = await this.withTimeout(signal, async (timeout) => {
+        const { client, disabled } = await this.client(call);
+        return call.forkFrom
+          ? this.fork(call, call.forkFrom, prompt, threadOptions, disabled, timeout, onMeta)
+          : runTurn(client.startThread(threadOptions), prompt, turnOptions(call, timeout), onMeta);
+      });
+      this.report(turn, onMeta);
       return turn.finalResponse;
     } finally {
-      timeout.clear();
       if (worktree) await worktree.cleanup(onMeta);
     }
+  }
+
+  /** Continues the session read-only, because only the format of an existing answer needs to change. */
+  async repair(call: WorkflowAgentCall, sessionId: string, problem: string, signal?: AbortSignal, onMeta?: OnMeta): Promise<unknown> {
+    const threadOptions: ThreadOptions = { ...this.threadOptions(call, this.options.cwd ?? process.cwd()), sandboxMode: "read-only" };
+    const turn = await this.withTimeout(signal, async (timeout) => {
+      const { client } = await this.client(call);
+      return runTurn(client.resumeThread(sessionId, threadOptions), repairPrompt(problem), turnOptions(call, timeout), undefined);
+    });
+    this.report(turn, onMeta);
+    return turn.finalResponse;
+  }
+
+  async prime(call: WorkflowAgentCall, signal?: AbortSignal, onMeta?: OnMeta): Promise<string> {
+    const threadOptions = this.threadOptions(call, this.options.cwd ?? process.cwd());
+    const prompt = [...sharedPromptParts(call, this.options.baseInstructions),
+      "Your task arrives in the next message. Do not use tools now. Reply with only the word READY."].filter(Boolean).join("\n\n");
+    let sessionId: string | undefined;
+    const turn = await this.withTimeout(signal, async (timeout) => {
+      const { client } = await this.client(call);
+      return runTurn(client.startThread(threadOptions), prompt, timeout.signal ? { signal: timeout.signal } : {}, (meta) => {
+        if (meta.sessionId) sessionId = meta.sessionId;
+      });
+    });
+    this.report(turn, onMeta);
+    if (!sessionId) throw new Error("Codex did not report a session id");
+    return sessionId;
+  }
+
+  private async fork(
+    call: WorkflowAgentCall, sessionId: string, prompt: string, options: ThreadOptions, disabledMcp: string[],
+    timeout: AgentTimeout, onMeta: OnMeta | undefined,
+  ): Promise<CodexTurn> {
+    const schemaDir = call.options.schema ? await mkdtemp(path.join(os.tmpdir(), "codex-workflow-schema-")) : undefined;
+    try {
+      const schemaFile = schemaDir ? path.join(schemaDir, "schema.json") : undefined;
+      if (schemaFile) await writeFile(schemaFile, JSON.stringify(toStrictJsonSchema(call.options.schema)));
+      return await runCodexFork({
+        command: this.options.command ?? process.env.CODEX_WORKFLOW_CODEX_COMMAND ?? "codex",
+        sessionId, prompt, options, disabledMcp,
+        ...(schemaFile ? { schemaFile } : {}),
+        signal: timeout.signal, timedOut: timeout.timedOut, timeoutMs: this.timeoutMs(),
+        onSession: (id) => onMeta?.({ sessionId: id }),
+      });
+    } finally {
+      if (schemaDir) await rm(schemaDir, { recursive: true, force: true });
+    }
+  }
+
+  private timeoutMs(): number {
+    return this.options.agentTimeoutMs ?? DEFAULT_AGENT_TIMEOUT_MS;
+  }
+
+  private async withTimeout(signal: AbortSignal | undefined, turn: (timeout: AgentTimeout) => Promise<CodexTurn>): Promise<CodexTurn> {
+    const timeout = startAgentTimeout(this.timeoutMs(), signal);
+    try {
+      return await turn(timeout);
+    } catch (error) {
+      // Our own timeout is a retryable agent failure, not a cancelled run.
+      if (timeout.timedOut()) throw agentTimeoutError(this.timeoutMs());
+      throw error;
+    } finally {
+      timeout.clear();
+    }
+  }
+
+  /** One client per set of disabled MCP servers, because the SDK takes that setting per client. */
+  private async client(call: WorkflowAgentCall): Promise<{ client: Codex; disabled: string[] }> {
+    if (this.options.codex) return { client: this.options.codex, disabled: [] };
+    this.servers ??= this.options.mcpServers ? Promise.resolve(this.options.mcpServers) : configuredMcpServers();
+    const disabled = disabledMcpServers(await this.servers, this.options.mcp, call.options.access?.mcp);
+    const key = JSON.stringify(disabled);
+    let client = this.clients.get(key);
+    if (!client) {
+      const { config, ...rest } = this.options.codexOptions ?? {};
+      const mcp = Object.fromEntries(disabled.map((name) => [name, { enabled: false }]));
+      client = new Codex({ ...rest, ...(config || disabled.length ? { config: { ...config, ...(disabled.length ? { mcp_servers: mcp } : {}) } } : {}) });
+      this.clients.set(key, client);
+    }
+    return { client, disabled };
+  }
+
+  private threadOptions(call: WorkflowAgentCall, workingDirectory: string): ThreadOptions {
+    const { options } = this;
+    const access = call.options.access;
+    const network = access?.network === false ? false : options.networkAccessEnabled;
+    const noWeb = access?.webSearch === false;
+    const effort = (call.options.effort as ThreadOptions["modelReasoningEffort"]) ?? options.modelReasoningEffort;
+    return {
+      workingDirectory,
+      sandboxMode: narrowSandbox(options.sandboxMode ?? "workspace-write", call),
+      skipGitRepoCheck: options.skipGitRepoCheck ?? true,
+      approvalPolicy: options.approvalPolicy ?? "never",
+      ...(options.model !== undefined ? { model: options.model } : {}),
+      ...(network !== undefined ? { networkAccessEnabled: network } : {}),
+      ...(!noWeb && options.webSearchMode !== undefined ? { webSearchMode: options.webSearchMode } : {}),
+      ...(noWeb ? { webSearchEnabled: false } : options.webSearchEnabled !== undefined ? { webSearchEnabled: options.webSearchEnabled } : {}),
+      ...(effort !== undefined ? { modelReasoningEffort: effort } : {}),
+      ...(options.additionalDirectories !== undefined ? { additionalDirectories: options.additionalDirectories } : {}),
+    };
+  }
+
+  private report(turn: CodexTurn, onMeta: OnMeta | undefined): void {
+    if (typeof turn.usage?.output_tokens !== "number") return;
+    onMeta?.({ outputTokens: turn.usage.output_tokens, usage: priceUsage(toUsage(turn.usage), this.options.pricing) });
+  }
+}
+
+function toUsage(usage: CodexUsage): AgentUsage {
+  return {
+    input: usage.input_tokens ?? 0, cachedInput: usage.cached_input_tokens ?? 0,
+    cacheWrite: usage.cache_write_input_tokens ?? 0, output: usage.output_tokens,
+  };
+}
+
+/**
+ * Codex needs a strict JSON Schema. Claude workflow schemas are looser, so optional fields become nullable
+ * in the copy sent here, and the runtime validates the result against the original.
+ */
+function turnOptions(call: WorkflowAgentCall, timeout: AgentTimeout): TurnOptions {
+  return {
+    ...(call.options.schema !== undefined ? { outputSchema: toStrictJsonSchema(call.options.schema) } : {}),
+    ...(timeout.signal !== undefined ? { signal: timeout.signal } : {}),
+  };
+}
+
+/** Runs one turn, reporting the session id early and the moment the model starts to respond. */
+async function runTurn(thread: Thread, prompt: string, options: TurnOptions, onMeta: OnMeta | undefined): Promise<CodexTurn> {
+  let reported = false;
+  const reportSession = () => {
+    const sessionId = thread.id;
+    if (!sessionId || reported) return;
+    reported = true;
+    clearInterval(watch);
+    try {
+      onMeta?.({ sessionId });
+    } catch {
+      // A progress listener must not crash the timer or retry a paid turn.
+    }
+  };
+  const watch = onMeta ? setInterval(reportSession, SESSION_CHECK_MS).unref() : undefined;
+  try {
+    if (typeof thread.runStreamed !== "function") return await thread.run(prompt, options);
+    const { events } = await thread.runStreamed(prompt, options);
+    let finalResponse = "";
+    let usage: CodexUsage | null = null;
+    let responding = false;
+    for await (const event of events) {
+      if (event.type === "thread.started") reportSession();
+      if (!responding && event.type.startsWith("item.")) {
+        responding = true;
+        onMeta?.({ responding });
+      }
+      if (event.type === "turn.started") finalResponse = "";
+      else if (event.type === "item.completed" && event.item.type === "agent_message") finalResponse = event.item.text;
+      else if (event.type === "turn.completed") usage = event.usage;
+      else if (event.type === "turn.failed") throw new Error(event.error.message);
+    }
+    return { finalResponse, usage };
+  } finally {
+    clearInterval(watch);
+    // Even immediate failures and short turns can have a rollout.
+    if (onMeta && !reported) reportSession();
   }
 }
 

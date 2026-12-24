@@ -33,7 +33,71 @@ export interface JsonSchema {
   [key: string]: unknown;
 }
 
+export const EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type SandboxLevel = "read-only" | "workspace-write" | "danger-full-access";
+
+/** Per-agent limits. They can only narrow what the provider already allows. */
+export interface AgentAccess {
+  sandbox?: SandboxLevel;
+  network?: boolean;
+  webSearch?: boolean;
+  /** `false` disables every configured MCP server. A list keeps only the named servers. */
+  mcp?: boolean | string[];
+}
+
+/** Handle returned by `context()`. The hash identifies the exact shared text. */
+export interface ContextRef {
+  name: string;
+  hash: string;
+}
+
+export interface ContextPackSpec {
+  name: string;
+  files: string[];
+  purpose?: string;
+  maxWords?: number;
+  provider?: string;
+  model?: string;
+  effort?: string;
+  phase?: string;
+}
+
+/** Token counts for one agent or run. `input` includes cached and cache-write tokens. */
+export interface AgentUsage {
+  input: number;
+  cachedInput: number;
+  cacheWrite: number;
+  output: number;
+  costUsd?: number;
+}
+
+/** USD per million tokens. */
+export interface UsagePricing {
+  input: number;
+  cachedInput: number;
+  cacheWrite?: number;
+  output: number;
+}
+
+export interface AgentDefinition {
+  name: string;
+  instructions: string;
+  readOnly: boolean;
+  model?: string;
+  effort?: string;
+  hash: string;
+}
+
+export type AgentTypeResolver = (name: string) => Promise<AgentDefinition | undefined>;
+
 export interface WorkflowAgentOptions {
+  /** Reasoning effort for this call. Overrides the provider's setting. */
+  effort?: string;
+  /** Shared text, or a pack from `context()`, placed at the start of the prompt. */
+  context?: string | ContextRef;
+  /** Start from a session that already holds `context`, when the backend supports it. */
+  fork?: boolean;
+  access?: AgentAccess;
   label?: string;
   phase?: string;
   schema?: JsonSchema;
@@ -55,6 +119,11 @@ export interface WorkflowAgentCall {
   phase?: string;
   runId: string;
   cacheKey: string;
+  /** Resolved text of `options.context`. */
+  sharedContext?: string;
+  /** Session that already holds the shared context. */
+  forkFrom?: string;
+  definition?: AgentDefinition;
 }
 
 /** Metadata a runner can report back mid-run (e.g. the Codex session/thread id). */
@@ -64,6 +133,11 @@ export interface WorkflowAgentMeta {
   sessionId?: string;
   /** Real output tokens this agent spent, when the runner can report them (feeds `budget`). */
   outputTokens?: number;
+  usage?: AgentUsage;
+  /** The model has begun to respond, so its prompt prefix is available to other calls. */
+  responding?: boolean;
+  /** A non-fatal problem worth showing in the run log. */
+  warning?: string;
   /** Path of an isolation worktree this agent ran in, reported when it is preserved for review. */
   worktreePath?: string;
   /** True when the worktree had changes and was kept on disk instead of being removed. */
@@ -86,6 +160,10 @@ export interface AgentFailure {
 
 export interface WorkflowAgentRunner {
   run(call: WorkflowAgentCall, signal?: AbortSignal, onMeta?: (meta: WorkflowAgentMeta) => void): Promise<unknown>;
+  /** Ask the same session to correct a structured result that failed validation. */
+  repair?(call: WorkflowAgentCall, sessionId: string, problem: string, signal?: AbortSignal, onMeta?: (meta: WorkflowAgentMeta) => void): Promise<unknown>;
+  /** Open a session holding only the shared context, and return its id for forking. */
+  prime?(call: WorkflowAgentCall, signal?: AbortSignal, onMeta?: (meta: WorkflowAgentMeta) => void): Promise<string>;
 }
 
 /**
@@ -125,6 +203,7 @@ export interface WorkflowProgressAgent {
   key?: string;
   /** Backend session/thread id once known. */
   sessionId?: string;
+  usage?: AgentUsage;
 }
 
 export interface WorkflowProgressPhase {
@@ -165,6 +244,16 @@ export interface WorkflowRunOptions {
   workflowIdleTimeoutMs?: number | null;
   /** Resolves nested `workflow(nameOrRef)` calls. Without it, `workflow()` throws at runtime. */
   resolveWorkflow?: WorkflowResolver;
+  /** Loads instructions for `agent({ agentType })`. */
+  resolveAgentType?: AgentTypeResolver;
+  /** Where context packs are kept between runs. Without it they last for one run. */
+  contextDir?: string;
+  /** Where `handoff()` stores full reports. Without it reports are passed through whole. */
+  reportDir?: string;
+  /** Reject clocks, randomness, imports and host access in workflow scripts. */
+  strict?: boolean;
+  /** Serves the in-script `board` primitive. */
+  board?: (action: string, payload: unknown) => Promise<unknown>;
 }
 
 export interface WorkflowRunResult<T = unknown> {
@@ -178,6 +267,7 @@ export interface WorkflowRunResult<T = unknown> {
   cacheHits: number;
   /** Agents that failed after exhausting retries (each returned null to the script). */
   failures: AgentFailure[];
+  usage: AgentUsage;
 }
 
 export interface ParsedWorkflow {

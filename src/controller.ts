@@ -121,5 +121,10 @@ function controllerRunOptions(options: WorkflowControllerOptions): WorkflowContr
   if (options.onProgress !== undefined) runOptions.onProgress = options.onProgress;
   if (options.bunPath !== undefined) runOptions.bunPath = options.bunPath;
   if (options.workflowIdleTimeoutMs !== undefined) runOptions.workflowIdleTimeoutMs = options.workflowIdleTimeoutMs;
+  if (options.resolveAgentType !== undefined) runOptions.resolveAgentType = options.resolveAgentType;
+  if (options.contextDir !== undefined) runOptions.contextDir = options.contextDir;
+  if (options.reportDir !== undefined) runOptions.reportDir = options.reportDir;
+  if (options.strict !== undefined) runOptions.strict = options.strict;
+  if (options.board !== undefined) runOptions.board = options.board;
   return runOptions;
 }

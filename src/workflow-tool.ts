@@ -7,6 +7,7 @@ import { parseWorkflowScript } from "./parser.js";
 import { runWorkflow } from "./runtime.js";
 import type {
   AgentFailure,
+  AgentUsage,
   WorkflowAgentRunner,
   WorkflowMeta,
   WorkflowRef,
@@ -44,6 +45,7 @@ export interface WorkflowOutput<T = unknown> {
     phases: string[];
     logs: string[];
     failures: AgentFailure[];
+    usage: AgentUsage;
   };
 }
 
@@ -243,6 +245,7 @@ function workflowOutput<T>(
       phases: result.phases,
       logs: result.logs,
       failures: result.failures,
+      usage: result.usage,
     },
   };
 }

@@ -1,16 +1,26 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Ajv } from "ajv/dist/ajv.js";
+import { atomicWriteFile } from "./atomic-file.js";
+import { ContextPacks } from "./context-pack.js";
 import { WorkflowAbortError, WorkflowAgentCapError, WorkflowBudgetExceededError, WorkflowInputError } from "./errors.js";
 import { cloneJournalResult, journalEntryFromCall, workflowAgentCacheKey } from "./journal.js";
 import { parseWorkflowScript } from "./parser.js";
+import { PATTERNS_SOURCE } from "./patterns.js";
+import { compileAgentSchema } from "./schema-check.js";
+import { assertStrictScript, STRICT_GLOBALS_SOURCE } from "./strict.js";
+import { addUsage, EMPTY_USAGE } from "./usage.js";
+import { EFFORT_LEVELS } from "./types.js";
 import type {
+  AgentUsage,
+  ContextRef,
   AgentFailure,
   JsonSchema,
   WorkflowMeta,
+  WorkflowAgentCall,
   WorkflowAgentMeta,
   WorkflowAgentOptions,
   WorkflowAgentRunner,
@@ -23,6 +33,9 @@ import type {
 const MAX_ITEMS_PER_CALL = 4096;
 const MAX_MANUAL_AGENT_RESTARTS = 3;
 const MAX_REQUESTED_CONCURRENCY = 256;
+/** Longest that calls sharing a context wait for the first one to begin responding. */
+const WARM_UP_LIMIT_MS = 60_000;
+const DEFAULT_HANDOFF_CHARS = 2000;
 const DEFAULT_WORKFLOW_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
 /** Cap the parent-side partial-line accumulator for child stdout (a giant no-newline line OOMs us). */
 const MAX_CHILD_STDOUT_LINE_BYTES = 32 * 1024 * 1024;
@@ -37,6 +50,7 @@ interface RuntimeState {
   cacheHits: number;
   spent: number;
   failures: AgentFailure[];
+  usage: AgentUsage;
 }
 
 interface ChildRequestMessage {
@@ -49,6 +63,8 @@ interface ChildRequestMessage {
     nameOrRef?: unknown;
     args?: unknown;
     depth?: unknown;
+    action?: unknown;
+    value?: unknown;
   };
 }
 
@@ -68,6 +84,7 @@ interface ChildErrorMessage {
   error: {
     message: string;
     stack?: string;
+    fatal?: boolean;
   };
 }
 
@@ -98,6 +115,7 @@ interface RunContext {
   recordPhase: (title: unknown) => void;
   runAgent: (prompt: unknown, options?: unknown) => Promise<unknown>;
   runNestedWorkflow: (nameOrRef: unknown, args: unknown, callerDepth: number) => Promise<unknown>;
+  runService: (type: string, payload: ChildRequestMessage["payload"]) => Promise<unknown>;
 }
 
 interface BunChildOptions {
@@ -109,6 +127,7 @@ interface BunChildOptions {
   recordPhase: (title: unknown) => void;
   runAgent: (prompt: unknown, options?: unknown) => Promise<unknown>;
   runNestedWorkflow: (nameOrRef: unknown, args: unknown, callerDepth: number) => Promise<unknown>;
+  runService: RunContext["runService"];
   spent: () => number;
 }
 
@@ -127,6 +146,7 @@ export async function runWorkflow<T = unknown>(
 ): Promise<WorkflowRunResult<T>> {
   const started = Date.now();
   const parsed = parseWorkflowScript(script);
+  if (options.strict) assertStrictScript(script);
   const runId = options.runId ?? `wf_${cryptoRandomId()}`;
   const ctx = createRunContext(options, runId);
 
@@ -145,6 +165,7 @@ export async function runWorkflow<T = unknown>(
       runId,
       cacheHits: ctx.state.cacheHits,
       failures: ctx.state.failures,
+      usage: ctx.state.usage,
     };
   } finally {
     if (ctx.inFlight.size > 0) {
@@ -156,7 +177,7 @@ export async function runWorkflow<T = unknown>(
 }
 
 function createRunContext(options: WorkflowRunOptions, runId: string): RunContext {
-  const state: RuntimeState = { logs: [], phases: [], agentCount: 0, nextAgentIndex: 0, cacheHits: 0, spent: 0, failures: [] };
+  const state: RuntimeState = { logs: [], phases: [], agentCount: 0, nextAgentIndex: 0, cacheHits: 0, spent: 0, failures: [], usage: EMPTY_USAGE };
   const tokenBudget = options.tokenBudget;
   const limiter = createLimiter(resolveConcurrency(options.concurrency));
   const internalAbort = new AbortController();
@@ -202,12 +223,36 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
     recordPhase,
     runAgent: () => Promise.reject(new Error("runAgent not initialized")),
     runNestedWorkflow: () => Promise.reject(new Error("runNestedWorkflow not initialized")),
+    runService: () => Promise.reject(new Error("runService not initialized")),
   };
+  const packs = new ContextPacks(ctx.cwd, options.contextDir, runId, (prompt, opts) => ctx.runAgent(prompt, opts), emitLog);
+  const warmUp = createWarmUp();
+  const primed = new WeakMap<WorkflowAgentRunner, Map<string, Promise<string>>>();
+  const loggedWarnings = new Set<string>();
+  const warnOnce = (message: string) => {
+    if (loggedWarnings.has(message)) return;
+    loggedWarnings.add(message);
+    emitLog(message);
+  };
+  const recordUsage = (usage: AgentUsage | undefined) => { state.usage = addUsage(state.usage, usage); };
 
   ctx.runAgent = async (prompt: unknown, rawOptions: unknown = {}) => {
     throwIfAborted();
     const taskPrompt = requireString(prompt, "agent prompt");
-    const agentOptions = normalizeAgentOptions(rawOptions);
+    const requested = normalizeAgentOptions(rawOptions);
+    const definition = requested.agentType ? await options.resolveAgentType?.(requested.agentType) : undefined;
+    const context = typeof requested.context === "string" ? packs.register(requested.context) : requested.context;
+    const sharedContext = context ? packs.text(context) : undefined;
+    if (requested.fork && !context) throw new WorkflowInputError("agent({ fork: true }) also needs context");
+    // A definition fills gaps. Its model is only a routing hint, so it never overrides a chosen provider.
+    const agentOptions: WorkflowAgentOptions = {
+      ...requested,
+      ...(context ? { context } : {}),
+      ...(definition?.effort && !requested.effort ? { effort: definition.effort } : {}),
+      ...(definition?.model && !requested.model && !requested.provider ? { model: definition.model } : {}),
+    };
+    // Checked before the call is counted or paid for.
+    if (agentOptions.schema !== undefined) compileAgentSchema(ajv, agentOptions.schema);
     if (state.agentCount >= ctx.maxAgents) {
       throw new WorkflowAgentCapError(
         `Workflow agent() call cap reached (${ctx.maxAgents}). This usually means a loop using budget.remaining() never terminates because no token budget was set — remaining() returns Infinity when budget.total is null. Add a hard iteration cap to the loop, or pass a token budget.`,
@@ -229,14 +274,18 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
     // cache. A user-set label is part of the caller's identity and stays in the key. The display/journal
     // label keeps its index.
     const cacheKeyOptions = userLabel ? callOptions : omitKey(callOptions, "label");
-    const cacheKey = workflowAgentCacheKey({ prompt: taskPrompt, options: cacheKeyOptions });
-    const call = {
+    const cacheKey = workflowAgentCacheKey({
+      prompt: taskPrompt, options: cacheKeyOptions, ...(definition ? { definition: definition.hash } : {}),
+    });
+    const call: WorkflowAgentCall = {
       prompt: taskPrompt,
       options: callOptions,
       index,
       runId,
       cacheKey,
       ...(assignedPhase !== undefined ? { phase: assignedPhase } : {}),
+      ...(sharedContext !== undefined ? { sharedContext } : {}),
+      ...(definition ? { definition } : {}),
     };
 
     return limiter(async () => {
@@ -295,6 +344,8 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
         let sessionId: string | undefined;
         let backend: string | undefined;
         let outputTokens: number | undefined;
+        let usage: AgentUsage | undefined;
+        let warm: WarmUpTurn | undefined;
         const onMeta = (meta: WorkflowAgentMeta) => {
           if (!acceptingMeta || signal.aborted) return;
           if (meta.backend) backend = meta.backend;
@@ -310,7 +361,11 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
               }),
             );
           }
-          if (typeof meta.outputTokens === "number") outputTokens = meta.outputTokens;
+          // A correction turn reports separately, so counts accumulate within one attempt.
+          if (typeof meta.outputTokens === "number") outputTokens = (outputTokens ?? 0) + meta.outputTokens;
+          if (meta.usage) usage = addUsage(usage ?? EMPTY_USAGE, meta.usage);
+          if (meta.warning) warnOnce(meta.warning);
+          if (meta.responding) warm?.ready();
           if (meta.worktreePreserved && meta.worktreePath) {
             emitLog(`agent ${label} worktree preserved at ${meta.worktreePath} (had changes)`);
           }
@@ -319,16 +374,33 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
         let failure: { error: unknown } | undefined;
         let result: unknown;
         try {
-          runPromise = Promise.resolve(runner.run(call, signal, onMeta));
+          const active = runner;
+          runPromise = (async () => {
+            const forkFrom = context && agentOptions.fork ? await primeSession(active, call, signal, onMeta) : undefined;
+            if (context && !forkFrom) {
+              warm = await warmUp.enter(active, `${context.hash}:${agentOptions.effort ?? ""}`, signal);
+            }
+            const raw = await active.run(forkFrom ? { ...call, forkFrom } : call, signal, onMeta);
+            if (signal.aborted) return undefined;
+            try {
+              return normalizeAgentResult(raw, agentOptions.schema);
+            } catch (error) {
+              // The work is done and only its format is wrong, so correct it in the same session once.
+              if (!active.repair || !sessionId || budgetExhausted()) throw error;
+              emitLog(`agent ${label} returned an invalid result; asking the same session to correct it: ${errorMessage(error)}`);
+              const fixed = await active.repair(call, sessionId, errorMessage(error), signal, onMeta);
+              return signal.aborted ? undefined : normalizeAgentResult(fixed, agentOptions.schema);
+            }
+          })();
           inFlight.add(runPromise);
-          const raw = await runPromise;
-          // Only the model turn + schema validation are retryable; an AJV validation failure re-runs.
-          if (!signal.aborted) result = normalizeAgentResult(raw, agentOptions.schema);
+          result = await runPromise;
         } catch (error) {
           if (!runPromise && !activeAttempt?.action) throw error;
           failure = { error };
         } finally {
           acceptingMeta = false;
+          warm?.ready();
+          recordUsage(usage);
           activeAttempt?.finish();
           if (runPromise) inFlight.delete(runPromise);
         }
@@ -383,6 +455,7 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
               key: cacheKey,
               ...(backend ? { backend } : {}),
               ...(sessionId ? { sessionId } : {}),
+              ...(usage ? { usage } : {}),
             }),
           );
         } catch (progressError) {
@@ -406,6 +479,46 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
     });
   };
 
+  /** Opens one shared session per runner, context and effort. Falls back to a normal call when it cannot. */
+  const primeSession = async (
+    runner: WorkflowAgentRunner, call: WorkflowAgentCall, signal: AbortSignal, onMeta: (meta: WorkflowAgentMeta) => void,
+  ): Promise<string | undefined> => {
+    if (!runner.prime) {
+      warnOnce("fork is not supported by this backend; sending the shared context with each call instead");
+      return undefined;
+    }
+    const sessions = primed.get(runner) ?? new Map<string, Promise<string>>();
+    primed.set(runner, sessions);
+    const key = JSON.stringify([(call.options.context as ContextRef).hash, call.options.effort ?? null, call.options.access ?? null]);
+    let session = sessions.get(key);
+    if (!session) {
+      // Usage belongs to the call that opened the session. Its session id must not replace the call's own.
+      session = runner.prime(call, agentSignal, ({ usage, outputTokens, warning }) => onMeta({
+        ...(usage ? { usage } : {}), ...(outputTokens !== undefined ? { outputTokens } : {}), ...(warning ? { warning } : {}),
+      }));
+      sessions.set(key, session);
+      session.catch(() => { if (sessions.get(key) === session) sessions.delete(key); });
+    }
+    try {
+      return await session;
+    } catch (error) {
+      if (signal.aborted) throw error;
+      warnOnce(`could not open a session to fork (${errorMessage(error)}); sending the shared context instead`);
+      return undefined;
+    }
+  };
+
+  ctx.runService = async (type, payload) => {
+    throwIfAborted();
+    if (type === "context") return packs.build(payload.value);
+    if (type === "handoff") return writeHandoff(options.reportDir, runId, payload.value, payload.options);
+    if (type === "board") {
+      if (!options.board) throw new WorkflowInputError("board is not available in this run");
+      return options.board(requireString(payload.action, "board action"), payload.value);
+    }
+    throw new WorkflowInputError(`Unknown workflow request: ${type}`);
+  };
+
   ctx.runNestedWorkflow = (nameOrRef: unknown, args: unknown, callerDepth: number) => {
     // Register the nested run in `inFlight` SYNCHRONOUSLY (before any await), so a fire-and-forget
     // `workflow()` still running when the root settles is awaited (and its child killed) in the
@@ -424,6 +537,7 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
       const ref = toWorkflowRef(nameOrRef);
       const resolved = await options.resolveWorkflow(ref);
       const parsed = parseWorkflowScript(resolved.script);
+      if (options.strict) assertStrictScript(resolved.script);
       return executeWorkflow(parsed.body, parsed.meta, ctx, args, callerDepth + 1, resolved.name);
     })();
     inFlight.add(promise);
@@ -453,7 +567,7 @@ async function executeWorkflow(
     const runnerPath = path.join(tempDir, `${safeName}.runner.ts`);
     await writeFile(
       runnerPath,
-      bunRunnerSource(body, ctx.tokenBudget, args, ctx.cwd, depth, phasePrefix, phaseModelMap(meta)),
+      bunRunnerSource(body, ctx.tokenBudget, args, ctx.cwd, depth, phasePrefix, phaseModelMap(meta), ctx.options.strict === true),
       "utf8",
     );
     const childOptions: BunChildOptions = {
@@ -467,6 +581,7 @@ async function executeWorkflow(
       recordPhase: ctx.recordPhase,
       runAgent: ctx.runAgent,
       runNestedWorkflow: ctx.runNestedWorkflow,
+      runService: ctx.runService,
       spent: () => ctx.state.spent,
     };
     return await runBunChild(runnerPath, childOptions);
@@ -483,6 +598,7 @@ function bunRunnerSource(
   depth: number,
   phasePrefix: string | undefined,
   phaseModels: Record<string, string>,
+  strict: boolean,
 ): string {
   return `const IPC_PREFIX = ${JSON.stringify(IPC_PREFIX)};
 let nextRequestId = 1;
@@ -646,6 +762,15 @@ async function pipeline(items, ...stages) {
   );
 }
 
+const context = (spec) => trackWorkflowPromise(request("context", { value: spec }));
+const handoff = (report, options) => trackWorkflowPromise(request("handoff", { value: report, options }));
+const boardCall = (action) => (value) => trackWorkflowPromise(request("board", { action, value }));
+const board = Object.freeze({
+  record: boardCall("record"), find: boardCall("find"),
+  addTask: boardCall("addTask"), tasks: boardCall("tasks"), claim: boardCall("claim"),
+  renew: boardCall("renew"), release: boardCall("release"), complete: boardCall("complete"),
+});
+${PATTERNS_SOURCE}
 const budget = Object.freeze({
   total: tokenBudget,
   spent: () => sharedSpent,
@@ -670,12 +795,13 @@ function assertNoWorkflowPromises(value, seen = new Set()) {
   for (const item of Object.values(value)) assertNoWorkflowPromises(item, seen);
 }
 
-async function __workflow_main() {
+${strict ? STRICT_GLOBALS_SOURCE : ""}
+async function __workflow_main(${strict ? "Date, Math" : ""}) {
 ${body}
 }
 
 try {
-  const result = await __workflow_main();
+  const result = await __workflow_main(${strict ? "__StrictDate, __strictMath" : ""});
   assertNoWorkflowPromises(result);
   finish({ kind: "result", value: result });
 } catch (error) {
@@ -684,6 +810,7 @@ try {
     error: {
       message: errorMessage(error),
       stack: error instanceof Error ? error.stack : undefined,
+      fatal: Boolean(error && error.__workflowFatal),
     },
   });
 }
@@ -857,7 +984,18 @@ function handleChildStdoutLine(
       options
         .runNestedWorkflow(message.payload.nameOrRef, message.payload.args, callerDepth)
         .then((value) => sendChildResponse(child, message.id, value, undefined, options.spent()))
-        .catch((error) => sendChildResponse(child, message.id, undefined, error, options.spent(), true))
+        // Only a cap, budget, abort or routing failure stops the parent. Anything else is an ordinary
+        // error: catchable, and null inside parallel() or pipeline().
+        .catch((error) => sendChildResponse(child, message.id, undefined, error, options.spent(), isFatalError(error)))
+        .finally(requestHooks.requestSettled);
+      return;
+    }
+    if (message.type === "context" || message.type === "handoff" || message.type === "board") {
+      requestHooks.requestStarted();
+      options
+        .runService(message.type, message.payload)
+        .then((value) => sendChildResponse(child, message.id, value, undefined, options.spent()))
+        .catch((error) => sendChildResponse(child, message.id, undefined, error, options.spent(), isFatalError(error)))
         .finally(requestHooks.requestSettled);
       return;
     }
@@ -873,6 +1011,7 @@ function handleChildStdoutLine(
   if (message.kind === "error") {
     const error = new WorkflowInputError(message.error.message);
     if (message.error.stack) error.stack = message.error.stack;
+    if (message.error.fatal) fatalErrors.add(error);
     settle(error);
   }
 }
@@ -899,6 +1038,53 @@ function sendChildResponse(
   }
 }
 
+/** Errors that already hard-failed inside a nested workflow. */
+const fatalErrors = new WeakSet<object>();
+
+function isFatalError(error: unknown): boolean {
+  return error instanceof WorkflowAbortError || error instanceof WorkflowAgentCapError ||
+    error instanceof WorkflowBudgetExceededError || (error instanceof Error && fatalErrors.has(error));
+}
+
+interface WarmUpTurn { ready: () => void }
+
+/**
+ * Lets one call per runner and context go first. The rest wait until it begins responding, because a
+ * prompt prefix can only be read from cache after the first request has written it.
+ */
+function createWarmUp() {
+  const groups = new WeakMap<WorkflowAgentRunner, Map<string, Promise<void>>>();
+  return {
+    async enter(runner: WorkflowAgentRunner, key: string, signal: AbortSignal): Promise<WarmUpTurn> {
+      const gates = groups.get(runner) ?? new Map<string, Promise<void>>();
+      groups.set(runner, gates);
+      const gate = gates.get(key);
+      if (!gate) {
+        let ready!: () => void;
+        gates.set(key, new Promise<void>((resolve) => { ready = resolve; }));
+        return { ready };
+      }
+      const limit = new AbortController();
+      await Promise.race([gate, abortableDelay(WARM_UP_LIMIT_MS, AbortSignal.any([signal, limit.signal]))]);
+      limit.abort();
+      return { ready: () => {} };
+    },
+  };
+}
+
+/** Keeps short reports whole. Stores a long one in a file and returns its opening plus the path. */
+async function writeHandoff(dir: string | undefined, runId: string, value: unknown, rawOptions: unknown): Promise<unknown> {
+  const limit = (rawOptions as { limit?: unknown } | undefined)?.limit ?? DEFAULT_HANDOFF_CHARS;
+  if (!Number.isSafeInteger(limit) || (limit as number) < 1) throw new WorkflowInputError("handoff limit must be a positive integer");
+  if (value === null || value === undefined) return null;
+  const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  if (!dir || text.length <= (limit as number)) return text;
+  const name = createHash("sha256").update(text).digest("hex").slice(0, 16);
+  const file = path.join(dir, runId.replace(/[^A-Za-z0-9_.-]/g, "_"), `${name}.md`);
+  await atomicWriteFile(file, text);
+  return `${text.slice(0, limit as number)}\n[Shortened from ${text.length} characters. Full report: ${file}]`;
+}
+
 function isClosedPipeError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const code = (error as NodeJS.ErrnoException).code;
@@ -916,6 +1102,10 @@ function normalizeAgentOptions(value: unknown): WorkflowAgentOptions {
   setOptionalString(normalized, "provider", options.provider, "agent provider");
   setOptionalString(normalized, "isolation", options.isolation, "agent isolation");
   setOptionalString(normalized, "agentType", options.agentType, "agent type");
+  setOptionalString(normalized, "effort", options.effort, "agent effort");
+  if (normalized.effort !== undefined && !(EFFORT_LEVELS as readonly string[]).includes(normalized.effort)) {
+    throw new WorkflowInputError(`agent effort must be one of ${EFFORT_LEVELS.join(", ")}, got "${normalized.effort}"`);
+  }
   return normalized;
 }
 

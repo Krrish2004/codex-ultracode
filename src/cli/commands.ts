@@ -27,6 +27,7 @@ import {
   discoverProviderConfig,
   loadProviderConfig,
   PI_API_SHAPES,
+  PI_THINKING_LEVELS,
   REASONING_EFFORTS,
   SANDBOX_MODES,
   WEB_SEARCH_MODES,
@@ -46,6 +47,9 @@ import { protectReplayWrites, replayJournal } from "./replay.js";
 import { observeCall, type AgentCall } from "./snapshot.js";
 import { builtInAskPath, isUltracodeAgentLimit } from "./ultracode.js";
 import type { Implementation } from "./implementation.js";
+import { agentTypeResolver } from "../agent-types.js";
+import { formatUsage } from "../usage.js";
+import type { UsagePricing } from "../types.js";
 
 const exec = promisify(execFile);
 
@@ -92,6 +96,9 @@ export interface RunFlags {
   webSearch?: boolean;
   networkAccess?: boolean;
   webSearchMode?: string;
+  mcp?: boolean | string[];
+  pricing?: UsagePricing;
+  strict?: boolean;
   yolo?: boolean;
   approve?: boolean;
   contextFiles?: boolean;
@@ -296,6 +303,7 @@ async function executeRun(
   const json = flags.json === true;
   const mode: ProgressMode = json || flags.quiet ? "silent" : flags["no-progress"] ? "plain" : "pretty";
   const renderer = new ProgressRenderer(mode);
+  const strict = flags.strict === true || options.resumeRecord?.strict === true;
 
   // Runtime data (runs/journal/links) lives in the global data dir so it's shared across projects;
   // `cwd` stays the project dir (where Codex agents run).
@@ -383,6 +391,7 @@ async function executeRun(
       cwd,
       fakeAgent: Boolean(process.env.CODEX_WORKFLOW_FAKE_AGENT),
       ...(options.implementation && { implementation: true }),
+      ...(strict ? { strict } : {}),
       limits: { ...numericOptions, ...(flags["agent-timeout"] !== undefined ? { agentTimeoutMs: Number(flags["agent-timeout"]) } : {}) },
       name: options.resumeRecord?.name ?? input.name ?? path.basename(String(input.scriptPath ?? "inline")),
       ...(options.resumeRecord?.description ? { description: options.resumeRecord.description } : {}),
@@ -509,6 +518,11 @@ async function executeRun(
         persistDir: runsDir(dataDir),
         journalDir: journalDir(dataDir),
         ...numericOptions,
+        // The implementation workflow assigns its own roles and checkouts.
+        ...(implementation ? {} : { resolveAgentType: agentTypeResolver(cwd) }),
+        contextDir: path.join(dataDir, "contexts"),
+        reportDir: path.join(dataDir, "reports"),
+        ...(strict ? { strict } : {}),
         ...(implementation ? { bunPath: "bun" } : flags.bun ? { bunPath: flags.bun } : {}),
       });
       const { scriptPath: completedPath, ...completed } = await controller.run({
@@ -542,6 +556,7 @@ async function executeRun(
         agentCount: output.stats.agentCount,
         agentCalls: [...agentCalls.values()],
         cacheHits: output.stats.cacheHits,
+        usage: output.stats.usage,
         failureCount: output.stats.failures.length,
         // Promote failure detail into the record — the events file (its only other home) is about to be
         // deleted, and failed agents are never journaled, so this is where the viewer reads them from.
@@ -740,6 +755,7 @@ export async function showCommand(runId: string | undefined, flags: { cwd?: stri
   if (record.scriptPath) process.stdout.write(`  script: ${record.scriptPath}\n`);
   if (record.durationMs !== undefined) process.stdout.write(`  duration: ${(record.durationMs / 1000).toFixed(1)}s\n`);
   if (record.agentCount !== undefined) process.stdout.write(`  agents: ${record.agentCount} (cache hits: ${record.cacheHits ?? 0})\n`);
+  if (record.usage?.input) process.stdout.write(`  tokens: ${formatUsage(record.usage)}\n`);
   if (record.failureCount) process.stdout.write(`  ${yellow(`failed agents: ${record.failureCount}`)} (use \`resume ${record.runId}\` to re-attempt)\n`);
   if (record.phases?.length) process.stdout.write(`  phases: ${record.phases.join(" → ")}\n`);
   if (record.error) process.stdout.write(`  ${red(`error: ${record.error}`)}\n`);
@@ -965,6 +981,7 @@ function providerDefToFlags(def: ProviderDef, effectiveModel: string | undefined
   const timeout = def.agentTimeoutMs !== undefined ? String(def.agentTimeoutMs) : base["agent-timeout"];
   if (timeout !== undefined) flags["agent-timeout"] = timeout;
   if (def.baseInstructions) flags.baseInstructions = def.baseInstructions;
+  if (def.pricing) flags.pricing = def.pricing;
   if (def.backend === "codex") {
     if (def.sandbox) flags.sandbox = def.sandbox;
     if (def.approval) flags.approval = def.approval;
@@ -972,6 +989,7 @@ function providerDefToFlags(def: ProviderDef, effectiveModel: string | undefined
     if (def.webSearch !== undefined) flags.webSearch = def.webSearch;
     if (def.networkAccess !== undefined) flags.networkAccess = def.networkAccess;
     if (def.webSearchMode) flags.webSearchMode = def.webSearchMode;
+    if (def.mcp !== undefined) flags.mcp = def.mcp;
   } else if (def.backend === "gemini") {
     if (def.geminiCommand) flags["gemini-command"] = def.geminiCommand;
     if (def.yolo !== undefined) flags.yolo = def.yolo;
@@ -1019,6 +1037,8 @@ function buildCodexRunner(cwd: string, flags: RunFlags): WorkflowAgentRunner {
   options.webSearchEnabled = flags.webSearch ?? true;
   options.networkAccessEnabled = flags.networkAccess ?? true;
   if (flags.webSearchMode) options.webSearchMode = assertOneOf(flags.webSearchMode, WEB_SEARCH_MODES, "webSearchMode") as ThreadOptions["webSearchMode"];
+  if (flags.mcp !== undefined) options.mcp = flags.mcp;
+  if (flags.pricing) options.pricing = flags.pricing;
   return new CodexSdkAgentRunner(options);
 }
 
@@ -1050,7 +1070,7 @@ function buildPiRunner(cwd: string, flags: RunFlags, dataDir: string): WorkflowA
   if (flags["pi-api"]) {
     options.api = assertOneOf(flags["pi-api"], PI_API_SHAPES, "api") as NonNullable<PiCliAgentRunnerOptions["api"]>;
   }
-  if (flags.thinking) options.thinking = assertOneOf(flags.thinking, REASONING_EFFORTS, "thinking");
+  if (flags.thinking) options.thinking = assertOneOf(flags.thinking, PI_THINKING_LEVELS, "thinking");
   if (flags["no-tools"]) options.noTools = true;
   if (flags.tools) options.tools = splitList(flags.tools);
   if (flags["exclude-tools"]) options.excludeTools = splitList(flags["exclude-tools"]);
@@ -1064,6 +1084,7 @@ function buildPiRunner(cwd: string, flags: RunFlags, dataDir: string): WorkflowA
   if (options.baseUrl && !options.model) {
     throw new WorkflowInputError("a pi provider with `baseUrl` requires `model` (the model id sent to the endpoint)");
   }
+  if (flags.pricing) options.pricing = flags.pricing;
   return new PiCliAgentRunner(options);
 }
 

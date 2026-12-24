@@ -8,6 +8,7 @@ import { builtInCommand, modeCommand } from "./cli/ultracode.js";
 const OPTIONS = {
   user: { type: "boolean" },
   snapshot: { type: "boolean" },
+  strict: { type: "boolean" },
   size: { type: "string" },
   check: { type: "string" },
   tui: { type: "boolean" },
@@ -70,6 +71,7 @@ Run options:
   --config <path>            Provider config file (TS/JS); auto-discovers codex-workflow.config.* in cwd / data dir
   --provider <name>          Run-level default provider from the config (per-agent: agent({provider}))
   --size <size>              Advisory plan size: small, medium, large or unrestricted
+  --strict                   Reject clocks, randomness, imports and host access in the script
   --snapshot                 Resume using the run's saved script
   --concurrency <n>          Max concurrent agents (explicit limit 256)
   --budget <tokens>          Token budget (estimate) shared across the run

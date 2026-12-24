@@ -2,7 +2,9 @@ import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { WorkflowInputError } from "../errors.js";
-import type { WorkflowAgentCall, WorkflowAgentMeta, WorkflowAgentRunner } from "../types.js";
+import type { AgentUsage, UsagePricing, WorkflowAgentCall, WorkflowAgentMeta, WorkflowAgentRunner } from "../types.js";
+import { addUsage, EMPTY_USAGE, priceUsage } from "../usage.js";
+import { narrowSandbox } from "./access.js";
 import { buildSubagentPrompt } from "./prompt.js";
 import { spawnAgentProcess } from "./spawn-process.js";
 import { DEFAULT_AGENT_TIMEOUT_MS, startAgentTimeout } from "./turn-control.js";
@@ -56,7 +58,11 @@ export interface PiCliAgentRunnerOptions {
   baseInstructions?: string;
   /** Per-agent total-duration timeout in ms. Defaults to 15 min; set 0 to disable. */
   agentTimeoutMs?: number;
+  pricing?: UsagePricing;
 }
+
+/** pi has no OS sandbox, so a read-only agent gets only tools that cannot change files. */
+const READ_ONLY_TOOLS = ["read", "grep", "find", "ls"];
 
 interface PiUsage {
   input?: number;
@@ -115,7 +121,7 @@ export class PiCliAgentRunner implements WorkflowAgentRunner {
       await this.ensureModelsConfig();
       const raw = await spawnAgentProcess({
         command,
-        args: buildPiArgs(prompt, this.options),
+        args: buildPiArgs(prompt, optionsForCall(this.options, call)),
         cwd: workingDirectory,
         env: this.spawnEnv(),
         maxStdoutBytes: MAX_STDOUT_BYTES,
@@ -133,7 +139,9 @@ export class PiCliAgentRunner implements WorkflowAgentRunner {
       // Report session + tokens BEFORE any throw so a failed/errored turn is still traceable and its
       // real token spend isn't lost.
       if (parsed.sessionId) onMeta?.({ backend: "pi", sessionId: parsed.sessionId });
-      if (typeof parsed.outputTokens === "number") onMeta?.({ outputTokens: parsed.outputTokens });
+      if (typeof parsed.outputTokens === "number") {
+        onMeta?.({ outputTokens: parsed.outputTokens, ...(parsed.usage ? { usage: priceUsage(parsed.usage, this.options.pricing) } : {}) });
+      }
       if (parsed.error) throw new Error(`pi agent failed: ${parsed.error}`);
       if (!parsed.hasAssistant) {
         const detail =
@@ -204,6 +212,20 @@ export class PiCliAgentRunner implements WorkflowAgentRunner {
   }
 }
 
+function optionsForCall(options: PiCliAgentRunnerOptions, call: WorkflowAgentCall): PiCliAgentRunnerOptions {
+  const effort = call.options.effort;
+  const readOnly = narrowSandbox("danger-full-access", call) === "read-only";
+  if (call.options.access?.network === false || call.options.access?.sandbox === "workspace-write") {
+    throw new WorkflowInputError("the pi backend cannot enforce this access limit; use read-only or a codex provider");
+  }
+  return {
+    ...options,
+    ...(effort ? { thinking: effort === "max" ? "xhigh" : effort } : {}),
+    ...(readOnly ? { tools: READ_ONLY_TOOLS.filter((tool) => !options.tools?.length || options.tools.includes(tool)) } : {}),
+    ...(readOnly && options.tools?.length && !options.tools.some((tool) => READ_ONLY_TOOLS.includes(tool)) ? { noTools: true } : {}),
+  };
+}
+
 function buildPiArgs(prompt: string, options: PiCliAgentRunnerOptions): string[] {
   const args = [...(options.args ?? [])];
   args.push("-p", "--mode", "json");
@@ -271,6 +293,7 @@ interface ParsedPiEvents {
   response: string;
   sessionId?: string;
   outputTokens?: number;
+  usage?: AgentUsage;
   /** True once any assistant message was seen (distinguishes "errored turn" from "no output at all"). */
   hasAssistant: boolean;
   /** Set when the final assistant turn ended in an error (pi still exits 0). */
@@ -287,6 +310,7 @@ export function parsePiEvents(raw: string): ParsedPiEvents {
   let lastAssistant: PiAssistantMessage | undefined;
   let outputTokens: number | undefined;
   let hasAssistant = false;
+  let usage: AgentUsage | undefined;
 
   for (const line of raw.split("\n")) {
     const trimmed = line.trim();
@@ -310,7 +334,14 @@ export function parsePiEvents(raw: string): ParsedPiEvents {
         hasAssistant = true;
         lastAssistant = message;
         const out = message.usage?.output;
-        if (typeof out === "number") outputTokens = (outputTokens ?? 0) + out;
+        if (typeof out === "number") {
+          outputTokens = (outputTokens ?? 0) + out;
+          // pi counts cached tokens separately from input. AgentUsage includes them.
+          const { input = 0, cacheRead = 0, cacheWrite = 0 } = message.usage ?? {};
+          usage = addUsage(usage ?? EMPTY_USAGE, {
+            input: input + cacheRead + cacheWrite, cachedInput: cacheRead, cacheWrite, output: out,
+          });
+        }
       }
     }
   }
@@ -323,6 +354,7 @@ export function parsePiEvents(raw: string): ParsedPiEvents {
       hasAssistant,
       ...(sessionId ? { sessionId } : {}),
       ...(outputTokens !== undefined ? { outputTokens } : {}),
+      ...(usage ? { usage } : {}),
       error: cleanPiErrorMessage(lastAssistant.errorMessage),
     };
   }
@@ -331,6 +363,7 @@ export function parsePiEvents(raw: string): ParsedPiEvents {
     hasAssistant,
     ...(sessionId ? { sessionId } : {}),
     ...(outputTokens !== undefined ? { outputTokens } : {}),
+      ...(usage ? { usage } : {}),
   };
 }
 

@@ -48,6 +48,11 @@ export class GeminiCliAgentRunner implements WorkflowAgentRunner {
     signal?: AbortSignal,
     onMeta?: (meta: WorkflowAgentMeta) => void,
   ): Promise<unknown> {
+    if (call.options.access || call.definition?.readOnly) {
+      // Running with more access than the script asked for would be worse than failing.
+      throw new WorkflowInputError("the gemini backend cannot enforce access limits or read-only agent types; use a codex or pi provider");
+    }
+    if (call.options.effort) onMeta?.({ warning: "effort is ignored by the gemini backend" });
     const baseCwd = this.options.cwd ?? process.cwd();
     const worktree = call.options.isolation === "worktree" ? await createDetachedWorktree(baseCwd) : undefined;
     const workingDirectory = worktree?.dir ?? baseCwd;

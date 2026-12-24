@@ -30,6 +30,7 @@ function updateCall(previous: AgentCall | undefined, event: WorkflowProgressAgen
     ...(event.options?.model && { model: event.options.model }),
     ...(event.prompt !== undefined && { prompt: event.prompt }),
     ...(event.error !== undefined && { error: event.error }),
+    ...(event.usage && { usage: event.usage }),
   };
 }
 

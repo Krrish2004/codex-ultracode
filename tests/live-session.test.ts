@@ -37,7 +37,9 @@ test("live sessions announce the thread before completion, once, and report outp
     finish();
   }
   assert.equal(await attempt, "done");
-  assert.deepEqual(events, [{backend:"codex"}, {sessionId:"example"}, {outputTokens:3}]);
+  assert.deepEqual(events, [{backend:"codex"}, {sessionId:"example"}, {
+    outputTokens: 3, usage: { input: 0, cachedInput: 0, cacheWrite: 0, output: 3 },
+  }]);
 });
 
 test("a failed fast turn still links its session and preserves the backend error", async () => {

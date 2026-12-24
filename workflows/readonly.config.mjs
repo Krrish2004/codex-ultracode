@@ -4,6 +4,8 @@ const readOnly = {
   approval: "never",
   networkAccess: false,
   webSearch: false,
+  // MCP tools run outside the sandbox and add their definitions to every prompt.
+  mcp: false,
   baseInstructions:
     "This is a read-only workflow. Stay in the requested project scope. " +
     "Do not edit files, send messages, start workflows, or delegate to other agents. " +

@@ -50,9 +50,11 @@ export class FileWorkflowJournal implements WorkflowJournal {
 export function workflowAgentCacheKey(input: {
   prompt: string;
   options: WorkflowAgentOptions;
+  /** Content hash of the agent type's definition, when it has one. */
+  definition?: string;
 }): string {
   return createHash("sha256")
-    .update(stableStringify({ prompt: input.prompt, options: input.options }))
+    .update(stableStringify({ prompt: input.prompt, options: input.options, definition: input.definition }))
     .digest("hex");
 }
 

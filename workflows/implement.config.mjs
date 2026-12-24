@@ -3,6 +3,7 @@ const shared = {
   approval: "never",
   networkAccess: false,
   webSearch: false,
+  mcp: false,
 };
 
 const instructions =

@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { atomicWriteFile } from "./atomic-file.js";
 import { FileWorkflowJournal } from "./journal.js";
 import { journalDir } from "./paths.js";
-import type { AgentFailure, WorkflowProgressAgent } from "./types.js";
+import type { AgentFailure, AgentUsage, WorkflowProgressAgent } from "./types.js";
 import type { WorkflowSourceKind } from "./workflow-tool.js";
 
 export type RunRecordStatus = "running" | "completed" | "failed" | "cancelled";
@@ -35,6 +35,7 @@ export interface AgentCall {
   sessionId?: string;
   model?: string;
   error?: string;
+  usage?: AgentUsage;
   /** Only needed when there is no successful journal entry. */
   prompt?: string;
   /** A result displaced by another invocation with the same key. An empty object represents undefined. */
@@ -81,6 +82,9 @@ export interface RunRecord {
   durationMs?: number;
   agentCount?: number;
   cacheHits?: number;
+  usage?: AgentUsage;
+  /** Script ran in strict mode. A resume keeps it on. */
+  strict?: boolean;
   /** Count of agents that failed after exhausting retries. */
   failureCount?: number;
   /**
