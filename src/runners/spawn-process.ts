@@ -31,6 +31,8 @@ export interface SpawnAgentOptions {
   signal: AbortSignal | undefined;
   timedOut: () => boolean;
   timeoutMs: number;
+  /** Receives stdout as it arrives. */
+  onStdout?: (text: string) => void;
   /** Maps a spawn `error` event (e.g. ENOENT / E2BIG) to a friendlier error. */
   normalizeSpawnError: (error: Error) => Error;
 }
@@ -110,7 +112,9 @@ export function spawnAgentProcess(options: SpawnAgentOptions): Promise<SpawnAgen
       if (pendingError !== undefined) return; // draining a doomed child; don't keep buffering
       stdoutBytes += chunk.length;
       if (stdoutBytes > options.maxStdoutBytes) return overflow("stdout", options.maxStdoutBytes);
-      stdout += stdoutDecoder.write(chunk);
+      const text = stdoutDecoder.write(chunk);
+      stdout += text;
+      options.onStdout?.(text);
     });
     child.stderr!.on("data", (chunk: Buffer) => {
       if (pendingError !== undefined) return;

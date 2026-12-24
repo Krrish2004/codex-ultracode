@@ -125,14 +125,21 @@ export async function builtInCommand(action: "ask" | "demo", task: string, flags
     console.error("Ultracode questions accept --max-agents from 4 to 64.");
     return 2;
   }
+  const { extractTokenBudget } = await import("../budget.js");
+  const request = demo || flags.budget ? { task } : extractTokenBudget(task);
+  if (!demo && !request.task) {
+    console.error("Add a task next to the token budget.");
+    return 2;
+  }
   const { runCommand } = await import("./commands.js");
   return runCommand(demo ? path.join(base, "demo.js") : builtInAskPath, {
     concurrency: "3",
     "max-agents": demo ? "12" : "6",
     "agent-retries": "0",
+    ...("budget" in request && request.budget ? { budget: request.budget } : {}),
     ...flags,
     "no-web": flags["no-web"] ?? !flags.open,
     config: path.join(base, "readonly.config.mjs"),
-    args: JSON.stringify({ task, ultra, design: !!flags.design, maxAgents, size:flags.size ?? "medium" }),
+    args: JSON.stringify({ task: request.task, ultra, design: !!flags.design, maxAgents, size:flags.size ?? "medium" }),
   });
 }

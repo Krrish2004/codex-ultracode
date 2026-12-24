@@ -4,13 +4,17 @@ import path from "node:path";
 import { Codex, type CodexOptions, type SandboxMode, type Thread, type ThreadOptions } from "@openai/codex-sdk";
 import type { AgentUsage, UsagePricing, WorkflowAgentCall, WorkflowAgentMeta, WorkflowAgentRunner } from "../types.js";
 import { priceUsage } from "../usage.js";
-import { configuredMcpServers, disabledMcpServers, narrowSandbox } from "./access.js";
-import { runCodexFork, type CodexTurn, type CodexUsage } from "./codex-fork.js";
+import { isMcpRestricted, listMcpServers, mcpOverrides, narrowSandbox, type McpServers } from "./access.js";
+import { codexUsageSince, runCodexFork, type CodexTurn, type CodexUsage } from "./codex-fork.js";
 import { buildSubagentPrompt, repairPrompt, sharedPromptParts } from "./prompt.js";
 import { agentTimeoutError, DEFAULT_AGENT_TIMEOUT_MS, startAgentTimeout, type AgentTimeout } from "./turn-control.js";
 import { createDetachedWorktree } from "./worktree.js";
 
 type OnMeta = (meta: WorkflowAgentMeta) => void;
+/** Everything needed to run Codex the same way through the SDK or directly. */
+interface CodexTarget { client: Codex; command: string; overrides: string[]; env: NodeJS.ProcessEnv }
+/** Listing takes about a second, so calls that start together share it. */
+const serverListings = new Map<string, Promise<McpServers>>();
 type TurnOptions = NonNullable<Parameters<Thread["run"]>[1]>;
 
 const SESSION_CHECK_MS = 400;
@@ -37,7 +41,7 @@ export interface CodexSdkAgentRunnerOptions {
   /** Codex executable used for forking, which the SDK does not support. */
   command?: string;
   /** Overrides server discovery in tests. */
-  mcpServers?: string[];
+  mcpServers?: McpServers;
 }
 
 /**
@@ -49,24 +53,31 @@ export interface CodexSdkAgentRunnerOptions {
  */
 export class CodexSdkAgentRunner implements WorkflowAgentRunner {
   private readonly clients = new Map<string, Codex>();
-  private servers: Promise<string[]> | undefined;
+  /** Last reported total of each session, to tell a later turn or fork apart from what came before. */
+  private readonly sessionUsage = new Map<string, CodexUsage>();
+  readonly reportsResponding = true;
 
   constructor(private readonly options: CodexSdkAgentRunnerOptions = {}) {}
 
   async run(call: WorkflowAgentCall, signal?: AbortSignal, onMeta?: OnMeta): Promise<unknown> {
-    onMeta?.({ backend: "codex" });
+    let sessionId: string | undefined;
+    const track: OnMeta = (meta) => {
+      sessionId = meta.sessionId ?? sessionId;
+      onMeta?.(meta);
+    };
+    track({ backend: "codex" });
     const baseCwd = this.options.cwd ?? process.cwd();
     const worktree = call.options.isolation === "worktree" ? await createDetachedWorktree(baseCwd) : undefined;
     try {
       const threadOptions = this.threadOptions(call, worktree?.dir ?? baseCwd);
       const prompt = buildPrompt(call, this.options.baseInstructions, Boolean(worktree));
       const turn = await this.withTimeout(signal, async (timeout) => {
-        const { client, disabled } = await this.client(call);
+        const target = await this.client(call, threadOptions.workingDirectory);
         return call.forkFrom
-          ? this.fork(call, call.forkFrom, prompt, threadOptions, disabled, timeout, onMeta)
-          : runTurn(client.startThread(threadOptions), prompt, turnOptions(call, timeout), onMeta);
+          ? this.fork(call, call.forkFrom, prompt, threadOptions, target, timeout, track)
+          : runTurn(target.client.startThread(threadOptions), prompt, turnOptions(call, timeout), track);
       });
-      this.report(turn, onMeta);
+      this.report(turn, onMeta, sessionId, call.forkFrom);
       return turn.finalResponse;
     } finally {
       if (worktree) await worktree.cleanup(onMeta);
@@ -80,7 +91,7 @@ export class CodexSdkAgentRunner implements WorkflowAgentRunner {
       const { client } = await this.client(call);
       return runTurn(client.resumeThread(sessionId, threadOptions), repairPrompt(problem), turnOptions(call, timeout), undefined);
     });
-    this.report(turn, onMeta);
+    this.report(turn, onMeta, sessionId, sessionId);
     return turn.finalResponse;
   }
 
@@ -95,13 +106,13 @@ export class CodexSdkAgentRunner implements WorkflowAgentRunner {
         if (meta.sessionId) sessionId = meta.sessionId;
       });
     });
-    this.report(turn, onMeta);
+    this.report(turn, onMeta, sessionId);
     if (!sessionId) throw new Error("Codex did not report a session id");
     return sessionId;
   }
 
   private async fork(
-    call: WorkflowAgentCall, sessionId: string, prompt: string, options: ThreadOptions, disabledMcp: string[],
+    call: WorkflowAgentCall, sessionId: string, prompt: string, options: ThreadOptions, target: CodexTarget,
     timeout: AgentTimeout, onMeta: OnMeta | undefined,
   ): Promise<CodexTurn> {
     const schemaDir = call.options.schema ? await mkdtemp(path.join(os.tmpdir(), "codex-workflow-schema-")) : undefined;
@@ -109,8 +120,8 @@ export class CodexSdkAgentRunner implements WorkflowAgentRunner {
       const schemaFile = schemaDir ? path.join(schemaDir, "schema.json") : undefined;
       if (schemaFile) await writeFile(schemaFile, JSON.stringify(toStrictJsonSchema(call.options.schema)));
       return await runCodexFork({
-        command: this.options.command ?? process.env.CODEX_WORKFLOW_CODEX_COMMAND ?? "codex",
-        sessionId, prompt, options, disabledMcp,
+        command: target.command, env: target.env, overrides: target.overrides,
+        sessionId, prompt, options,
         ...(schemaFile ? { schemaFile } : {}),
         signal: timeout.signal, timedOut: timeout.timedOut, timeoutMs: this.timeoutMs(),
         onSession: (id) => onMeta?.({ sessionId: id }),
@@ -137,20 +148,47 @@ export class CodexSdkAgentRunner implements WorkflowAgentRunner {
     }
   }
 
-  /** One client per set of disabled MCP servers, because the SDK takes that setting per client. */
-  private async client(call: WorkflowAgentCall): Promise<{ client: Codex; disabled: string[] }> {
-    if (this.options.codex) return { client: this.options.codex, disabled: [] };
-    this.servers ??= this.options.mcpServers ? Promise.resolve(this.options.mcpServers) : configuredMcpServers();
-    const disabled = disabledMcpServers(await this.servers, this.options.mcp, call.options.access?.mcp);
-    const key = JSON.stringify(disabled);
-    let client = this.clients.get(key);
-    if (!client) {
-      const { config, ...rest } = this.options.codexOptions ?? {};
-      const mcp = Object.fromEntries(disabled.map((name) => [name, { enabled: false }]));
-      client = new Codex({ ...rest, ...(config || disabled.length ? { config: { ...config, ...(disabled.length ? { mcp_servers: mcp } : {}) } } : {}) });
-      this.clients.set(key, client);
+  /** One client per set of overrides, because the SDK takes them per client. */
+  private async client(call: WorkflowAgentCall, cwd = this.options.cwd ?? process.cwd()): Promise<CodexTarget> {
+    const { codex, codexOptions = {} } = this.options;
+    const command = this.options.command ?? process.env.CODEX_WORKFLOW_CODEX_COMMAND ?? codexOptions.codexPathOverride;
+    if (codex) return { client: codex, command: command ?? "codex", overrides: [], env: process.env };
+    const base = { ...codexOptions, ...(command ? { codexPathOverride: command } : {}) };
+    const bundled = command ? { executable: command, pathDirs: [] } : bundledCodex();
+    const { executable } = bundled;
+    const inherited = codexOptions.env ?? process.env;
+    const env: NodeJS.ProcessEnv = {
+      ...inherited, ...(codexOptions.apiKey ? { CODEX_API_KEY: codexOptions.apiKey } : {}),
+      ...(bundled.pathDirs.length ? { PATH: [...bundled.pathDirs, inherited.PATH].filter(Boolean).join(path.delimiter) } : {}),
+    };
+    const own = [
+      ...flattenConfig(codexOptions.config ?? {}), ...(codexOptions.configOverrides ?? []),
+      ...(codexOptions.baseUrl ? [`openai_base_url=${JSON.stringify(codexOptions.baseUrl)}`] : []),
+    ];
+    // MCP tools run outside the sandbox, so a read-only definition has to lose them as well.
+    const rules = [this.options.mcp, call.options.access?.mcp, call.definition?.readOnly ? false : undefined];
+    const servers = await this.mcpServers(executable, env, own, cwd, isMcpRestricted(...rules));
+    const mcp = mcpOverrides(servers, ...rules);
+    const key = JSON.stringify(mcp);
+    const client = this.clients.get(key) ?? new Codex({ ...base, configOverrides: [...(codexOptions.configOverrides ?? []), ...mcp] });
+    this.clients.set(key, client);
+    return { client, command: executable, overrides: [...own, ...mcp], env };
+  }
+
+  private async mcpServers(command: string, env: NodeJS.ProcessEnv, overrides: string[], cwd: string, restricted: boolean): Promise<McpServers> {
+    if (this.options.mcpServers) return this.options.mcpServers;
+    const key = JSON.stringify([command, cwd, overrides, restricted]);
+    let listing = serverListings.get(key);
+    if (!listing) {
+      serverListings.set(key, listing = listMcpServers(command, cwd, env, overrides));
+      listing.catch(() => serverListings.delete(key));
     }
-    return { client, disabled };
+    try {
+      return await listing;
+    } finally {
+      // Config can change during a run. A stale list would leave a new server switched on.
+      if (restricted && serverListings.get(key) === listing) serverListings.delete(key);
+    }
   }
 
   private threadOptions(call: WorkflowAgentCall, workingDirectory: string): ThreadOptions {
@@ -173,10 +211,39 @@ export class CodexSdkAgentRunner implements WorkflowAgentRunner {
     };
   }
 
-  private report(turn: CodexTurn, onMeta: OnMeta | undefined): void {
+  /** `continues` is the session whose earlier usage this turn's total already contains. */
+  private report(turn: CodexTurn, onMeta: OnMeta | undefined, sessionId?: string, continues?: string): void {
     if (typeof turn.usage?.output_tokens !== "number") return;
-    onMeta?.({ outputTokens: turn.usage.output_tokens, usage: priceUsage(toUsage(turn.usage), this.options.pricing) });
+    const usage = codexUsageSince(turn.usage, continues ? this.sessionUsage.get(continues) : undefined);
+    if (sessionId) this.sessionUsage.set(sessionId, turn.usage);
+    onMeta?.({ outputTokens: usage.output_tokens, usage: priceUsage(toUsage(usage), this.options.pricing) });
   }
+}
+
+/** The SDK runs its own bundled Codex with extra tools on PATH, and its version can differ from the installed one. */
+function bundledCodex(): { executable: string; pathDirs: string[] } {
+  const { exec } = new Codex() as unknown as { exec?: { executablePath?: unknown; pathDirs?: unknown } };
+  return {
+    executable: typeof exec?.executablePath === "string" ? exec.executablePath : "codex",
+    pathDirs: Array.isArray(exec?.pathDirs) ? exec.pathDirs.filter((dir): dir is string => typeof dir === "string") : [],
+  };
+}
+
+const isTable = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** Same `key=value` form as the SDK, which does not export its own. */
+export function flattenConfig(config: Record<string, unknown>, prefix = ""): string[] {
+  return Object.entries(config).filter(([, value]) => value !== undefined).flatMap(([key, value]) => {
+    const name = prefix ? `${prefix}.${key}` : key;
+    return isTable(value) && Object.keys(value).length ? flattenConfig(value, name) : [`${name}=${toToml(value)}`];
+  });
+}
+
+function toToml(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(toToml).join(", ")}]`;
+  if (!isTable(value)) return JSON.stringify(value);
+  const fields = Object.entries(value).filter(([, item]) => item !== undefined);
+  return `{${fields.map(([key, item]) => `${/^[A-Za-z0-9_-]+$/.test(key) ? key : JSON.stringify(key)} = ${toToml(item)}`).join(", ")}}`;
 }
 
 function toUsage(usage: CodexUsage): AgentUsage {

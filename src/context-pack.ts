@@ -2,23 +2,37 @@ import { createHash } from "node:crypto";
 import { glob, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { atomicWriteFile } from "./atomic-file.js";
-import { WorkflowInputError } from "./errors.js";
+import { WorkflowAbortError, WorkflowInputError } from "./errors.js";
 import type { ContextPackSpec, ContextRef, JsonSchema } from "./types.js";
 
 const MAX_FILES = 200;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
-const MAX_REMEMBERED_BUILDS = 20;
 const SKIP = /(^|\/)(node_modules|\.git|dist|target)(\/|$)/;
 
 interface PackFile { path: string; sha256: string; notes: string }
+interface PackResult { overview: string; files: { path: string; notes: string }[] }
+
+/** What one `context()` call produced, so resuming that run gives its agents exactly the same text. */
+interface PackCall {
+  /** Which kind of context this was. One run can build several. */
+  pack: string;
+  /** 1 for the first identical call in the run, 2 for the second, and so on. */
+  occurrence: number;
+  text: string;
+  /** The agent call that was made, if any. Repeating it keeps agent numbering and hits the journal. */
+  asked?: string;
+}
+
 interface StoredPack {
   overview: string;
   files: PackFile[];
-  /** The prompt each run used, so resuming that run repeats the same call and hits its journal. */
-  builds: { runId: string; prompt: string }[];
 }
 
-type RunAgent = (prompt: string, options: Record<string, unknown>) => Promise<unknown>;
+/** `revise` supplies a new prompt when the journal has no answer for the given one. */
+type RunAgent = (prompt: string, options: Record<string, unknown>, scope?: AbortSignal, revise?: () => Promise<string>) => Promise<unknown>;
+type Hashed = Omit<PackFile, "notes">;
+/** Prepares concurrently, then starts in the order the calls arrived. */
+export type InOrder = <T, R>(prepare: (() => Promise<T>) | undefined, start: (value: T) => Promise<R>) => Promise<R>;
 
 const PACK_SCHEMA: JsonSchema = {
   type: "object",
@@ -40,6 +54,8 @@ const PACK_SCHEMA: JsonSchema = {
 
 const sha = (text: string | Buffer): string => createHash("sha256").update(text).digest("hex");
 
+const EMPTY_FILE = sha("");
+
 export function contextRef(name: string, text: string): ContextRef {
   return { name, hash: sha(text) };
 }
@@ -47,8 +63,11 @@ export function contextRef(name: string, text: string): ContextRef {
 /** Builds reusable notes about a set of files and re-reads only the files whose contents changed. */
 export class ContextPacks {
   private readonly texts = new Map<string, string>();
-  private readonly pending = new Map<string, Promise<ContextRef>>();
-  private readonly builtHere = new Set<string>();
+  private readonly pending = new Map<string, Promise<string>>();
+  private readonly packs = new Map<string, StoredPack>();
+  private readonly occurrences = new Map<string, number>();
+  private calls: Promise<PackCall[]> | undefined;
+  private writes: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly cwd: string,
@@ -56,6 +75,7 @@ export class ContextPacks {
     private readonly runId: string,
     private readonly runAgent: RunAgent,
     private readonly log: (message: string) => void,
+    private readonly inOrder: InOrder,
   ) {}
 
   /** Registers literal shared text. Agents given the same text share one prompt prefix. */
@@ -71,56 +91,105 @@ export class ContextPacks {
     return text;
   }
 
-  build(raw: unknown): Promise<ContextRef> {
+  async build(raw: unknown, scope?: AbortSignal): Promise<ContextRef> {
     const spec = validateSpec(raw);
-    const id = sha(JSON.stringify([this.cwd, spec.name, spec.purpose ?? "", [...spec.files].sort()]));
+    const id = sha(JSON.stringify([
+      this.cwd, spec.name, spec.purpose ?? "", [...spec.files].sort(), spec.maxWords, spec.provider, spec.model, spec.effort,
+    ]));
+    const occurrence = (this.occurrences.get(id) ?? 0) + 1;
+    this.occurrences.set(id, occurrence);
     const active = this.pending.get(id);
-    if (active) return active;
-    const build = this.refresh(id, spec).finally(() => this.pending.delete(id));
-    this.pending.set(id, build);
-    return build;
-  }
-
-  private async refresh(id: string, spec: ContextPackSpec): Promise<ContextRef> {
-    const current = await hashFiles(this.cwd, spec.files);
-    const stored = await this.read(id);
-    const known = new Map(stored?.files.map((file) => [file.path, file]));
-    const changed = current.filter((file) => known.get(file.path)?.sha256 !== file.sha256);
-    const kept = current.filter((file) => !changed.includes(file)).map((file) => known.get(file.path)!);
-    const replay = this.builtHere.has(id) ? undefined : stored?.builds.find((build) => build.runId === this.runId);
-    const removed = stored !== undefined && stored.files.some((file) => !current.some((item) => item.path === file.path));
-
-    if (stored && !changed.length) {
-      // Repeat this run's own call so a resumed run keeps the same agent order. The journal answers it.
-      if (replay) await this.ask(replay.prompt, spec);
-      this.builtHere.add(id);
-      if (removed) await this.write(id, { ...stored, files: kept });
-      this.log(`context ${spec.name}: reused notes for ${kept.length} file(s)`);
-      return this.register(render(spec.name, stored.overview, kept), spec.name);
-    }
-
-    const prompt = packPrompt(spec, changed.map((file) => file.path), stored?.overview);
-    const result = await this.ask(prompt, spec);
-    if (!result) throw new WorkflowInputError(`context ${spec.name} could not be built`);
-    const notes = new Map(result.files.map((file) => [file.path, file.notes.trim()]));
-    const fresh = changed.flatMap((file) => {
-      const text = notes.get(file.path);
-      return text ? [{ ...file, notes: text }] : [];
+    const request = { id, spec, occurrence, ...(scope ? { scope } : {}) };
+    const build = this.inOrder(async () => {
+      const [calls] = await Promise.all([this.earlierCalls(), this.read(id)]);
+      const replay = calls.find((call) => call.pack === id && call.occurrence === occurrence);
+      return { replay, current: replay || active ? undefined : await hashFiles(this.cwd, spec.files) };
+    }, async ({ replay, current }) => {
+      if (replay) return this.replay(request, replay);
+      if (current) return this.refresh(request, current);
+      try {
+        const text = await active!;
+        await this.remember({ pack: id, occurrence, text });
+        return text;
+      } catch (error) {
+        // The other caller's workflow was stopped, which must not fail this one.
+        if (!(error instanceof WorkflowAbortError) || scope?.aborted) throw error;
+        return this.refresh(request, await hashFiles(this.cwd, spec.files));
+      }
     });
-    // A file without notes is left out, so the next build asks for it again.
-    const missing = changed.filter((file) => !notes.get(file.path)).map((file) => file.path);
-    if (missing.length) this.log(`context ${spec.name}: no notes returned for ${missing.join(", ")}`);
-    const files = [...kept, ...fresh].sort((a, b) => a.path < b.path ? -1 : 1);
-    const builds = [...(stored?.builds ?? []).filter((build) => build.runId !== this.runId), { runId: this.runId, prompt }]
-      .slice(-MAX_REMEMBERED_BUILDS);
-    await this.write(id, { overview: result.overview.trim(), files, builds });
-    this.builtHere.add(id);
-    this.log(`context ${spec.name}: read ${changed.length} file(s), reused notes for ${kept.length}`);
-    return this.register(render(spec.name, result.overview.trim(), files), spec.name);
+    this.pending.set(id, build);
+    try {
+      return this.register(await build, spec.name);
+    } finally {
+      if (this.pending.get(id) === build) this.pending.delete(id);
+    }
   }
 
-  private async ask(prompt: string, spec: ContextPackSpec): Promise<{ overview: string; files: { path: string; notes: string }[] } | null> {
-    return await this.runAgent(prompt, {
+  /** Returns the text this run already used, even if the files have changed since. */
+  private async replay(request: PackRequest, call: PackCall): Promise<string> {
+    if (call.asked === undefined) return call.text;
+    // Without a stored answer this is a new reading, so it must ask about the files as they are now.
+    let fresh: Question | undefined;
+    const result = await this.ask(call.asked, request, async () => {
+      fresh = this.question(request, await hashFiles(this.cwd, request.spec.files), true);
+      return fresh.prompt;
+    });
+    return fresh ? this.apply(request, fresh, result) : call.text;
+  }
+
+  private async refresh(request: PackRequest, current: Hashed[]): Promise<string> {
+    const { id, spec, occurrence } = request;
+    const stored = this.packs.get(id);
+    const question = this.question(request, current, false);
+    if (!stored || question.changed.length) return this.apply(request, question, await this.ask(question.prompt, request));
+    const files = stored.files.filter((file) => current.some((item) => item.path === file.path));
+    const text = render(spec.name, stored.overview, files);
+    await this.save(id, { ...stored, files });
+    await this.remember({ pack: id, occurrence, text });
+    this.log(`context ${spec.name}: reused notes for ${files.length} file(s)`);
+    return text;
+  }
+
+  /** `always` asks about every file when none has changed, for a call that has to be made anyway. */
+  private question({ id, spec }: PackRequest, current: Hashed[], always: boolean): Question {
+    const stored = this.packs.get(id);
+    const known = new Map(stored?.files.map((file) => [file.path, file.sha256]));
+    const stale = current.filter((file) => known.get(file.path) !== file.sha256);
+    const changed = (stale.length || !always ? stale : current).map((file) => file.path);
+    return { current, changed, prompt: packPrompt(spec, changed, stored?.overview) };
+  }
+
+  private async apply(request: PackRequest, { current, changed, prompt }: Question, result: PackResult): Promise<string> {
+    const { id, spec, occurrence } = request;
+    const known = new Map(this.packs.get(id)?.files.map((file) => [file.path, file]));
+    const notes = new Map(result.files.map((file) => [this.relative(file.path), file.notes.trim()]));
+    // A file edited while the agent was reading may not match its notes.
+    const after = new Map((await hashFiles(this.cwd, spec.files).catch(() => [])).map((file) => [file.path, file.sha256]));
+    const missing: string[] = [];
+    const files = current.map((file) => {
+      const kept = known.get(file.path);
+      if (!changed.includes(file.path) && kept) return kept;
+      const text = notes.get(file.path) ?? "";
+      if (!text && file.sha256 !== EMPTY_FILE) missing.push(file.path);
+      const settled = after.get(file.path) === file.sha256 && (text || file.sha256 === EMPTY_FILE);
+      // Without a hash the file counts as changed, so the next call asks for it again.
+      return { path: file.path, sha256: settled ? file.sha256 : "", notes: text };
+    });
+    if (missing.length) this.log(`context ${spec.name}: no notes returned for ${missing.join(", ")}`);
+    const overview = result.overview.trim();
+    const text = render(spec.name, overview, files);
+    await this.save(id, { overview, files });
+    await this.remember({ pack: id, occurrence, text, asked: prompt });
+    this.log(`context ${spec.name}: read ${changed.length} file(s), reused notes for ${files.length - changed.length}`);
+    return text;
+  }
+
+  private relative(file: string): string {
+    return path.relative(this.cwd, path.resolve(this.cwd, file)).split(path.sep).join("/");
+  }
+
+  private async ask(prompt: string, { spec, scope }: PackRequest, revise?: () => Promise<string>): Promise<PackResult> {
+    const result = await this.runAgent(prompt, {
       label: `Build context ${spec.name}`,
       schema: PACK_SCHEMA,
       access: { sandbox: "read-only" },
@@ -128,23 +197,60 @@ export class ContextPacks {
       ...(spec.model ? { model: spec.model } : {}),
       ...(spec.effort ? { effort: spec.effort } : {}),
       ...(spec.phase ? { phase: spec.phase } : {}),
-    }) as { overview: string; files: { path: string; notes: string }[] } | null;
+    }, scope, revise) as PackResult | null;
+    if (!result) throw new WorkflowInputError(`context ${spec.name} could not be built`);
+    return result;
   }
 
-  private async read(id: string): Promise<StoredPack | undefined> {
+  private async read(id: string): Promise<void> {
+    if (this.packs.has(id)) return;
+    const stored = await this.load<StoredPack>(`${id}.json`);
+    // Another call may have loaded or updated it meanwhile.
+    if (stored && Array.isArray(stored.files) && !this.packs.has(id)) this.packs.set(id, stored);
+  }
+
+  /** Kept in one file per run, so runs that share notes cannot erase each other's history. */
+  private earlierCalls(): Promise<PackCall[]> {
+    return this.calls ??= this.load<PackCall[]>(this.callsFile()).then((calls) => Array.isArray(calls) ? calls : []);
+  }
+
+  private callsFile(): string {
+    return path.join("runs", `${sha(this.runId).slice(0, 32)}.json`);
+  }
+
+  private async load<T>(name: string): Promise<T | undefined> {
     if (!this.dir) return undefined;
     try {
-      return JSON.parse(await readFile(path.join(this.dir, `${id}.json`), "utf8")) as StoredPack;
+      return JSON.parse(await readFile(path.join(this.dir, name), "utf8")) as T;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") this.log(`context store unreadable, rebuilding: ${String(error)}`);
       return undefined;
     }
   }
 
-  private async write(id: string, pack: StoredPack): Promise<void> {
-    if (this.dir) await atomicWriteFile(path.join(this.dir, `${id}.json`), JSON.stringify(pack));
+  private async save(id: string, pack: StoredPack): Promise<void> {
+    this.packs.set(id, pack);
+    await this.write(`${id}.json`, pack);
+  }
+
+  private async remember(call: PackCall): Promise<void> {
+    // Chained, so two calls that finish together both end up in the list.
+    this.calls = this.earlierCalls().then((calls) =>
+      [...calls.filter((item) => item.pack !== call.pack || item.occurrence !== call.occurrence), call]);
+    await this.write(this.callsFile(), await this.calls);
+  }
+
+  private async write(name: string, value: unknown): Promise<void> {
+    const { dir } = this;
+    if (!dir) return;
+    const text = JSON.stringify(value);
+    this.writes = this.writes.catch(() => {}).then(() => atomicWriteFile(path.join(dir, name), text));
+    await this.writes;
   }
 }
+
+interface PackRequest { id: string; spec: ContextPackSpec; occurrence: number; scope?: AbortSignal }
+interface Question { current: Hashed[]; changed: string[]; prompt: string }
 
 function validateSpec(raw: unknown): ContextPackSpec {
   const spec = raw as ContextPackSpec | null;
@@ -193,5 +299,5 @@ function packPrompt(spec: ContextPackSpec, files: string[], overview: string | u
 }
 
 function render(name: string, overview: string, files: PackFile[]): string {
-  return [`# Shared context: ${name}`, overview, ...files.map((file) => `## ${file.path}\n${file.notes}`)].join("\n\n");
+  return [`# Shared context: ${name}`, overview, ...files.filter((file) => file.notes).map((file) => `## ${file.path}\n${file.notes}`)].join("\n\n");
 }

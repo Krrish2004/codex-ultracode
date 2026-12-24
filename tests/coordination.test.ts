@@ -1,0 +1,230 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import test, { type TestContext } from "node:test";
+import { promisify } from "node:util";
+import { Board, boardPath } from "../src/board.js";
+import { extractTokenBudget, parseTokenBudget } from "../src/budget.js";
+import { runBench } from "../src/cli/bench.js";
+import { composeScript } from "../src/cli/compose.js";
+import { notifyFinished } from "../src/cli/detach.js";
+import { runWorkflow, ScriptedAgentRunner } from "../src/index.js";
+import { serveMcp, WorkflowMcpServer } from "../src/mcp/server.js";
+import { parseWorkflowScript } from "../src/parser.js";
+import { assertStrictScript } from "../src/strict.js";
+
+const exec = promisify(execFile);
+const cli = path.resolve("dist/cli.js");
+async function dir(t: TestContext): Promise<string> {
+  const made = await realpath(await mkdtemp(path.join(tmpdir(), "coord-")));
+  t.after(() => rm(made, { recursive: true, force: true }));
+  return made;
+}
+async function home(t: TestContext): Promise<string> {
+  const made = await dir(t), prior = process.env.CODEX_WORKFLOW_HOME;
+  process.env.CODEX_WORKFLOW_HOME = made;
+  t.after(() => { if (prior === undefined) delete process.env.CODEX_WORKFLOW_HOME; else process.env.CODEX_WORKFLOW_HOME = prior; });
+  return made;
+}
+function board(t: TestContext, options: Partial<ConstructorParameters<typeof Board>[1]> = {}, file = ":memory:"): Board {
+  const made = new Board(file, { cwd: tmpdir(), author: "test", allowChecks: true, ...options });
+  t.after(() => made.close());
+  return made;
+}
+const node = (code: string) => [process.execPath, "-e", code];
+
+test("findings keep their source, ignore repeats and hide replaced entries", (t) => {
+  const b = board(t);
+  const first = b.record({ text: "retries are 3", source: "a.ts:4", confidence: 0.9 });
+  assert.equal(b.record({ text: "retries are 3", source: "a.ts:4" }).id, first.id);
+  const next = b.record({ text: "retries are 5", source: "a.ts:9", kind: "decision", supersedes: first.id });
+  assert.deepEqual(b.find().map((item) => item.id), [next.id]);
+  assert.equal(b.find({ includeReplaced: true }).length, 2);
+  assert.equal(b.find({ query: "%" }).length, 0, "wildcards are literal");
+  assert.equal(b.find({ query: "'; DROP TABLE findings; --" }).length, 0);
+  assert.equal(b.find({ kind: "finding" }).length, 0);
+  assert.throws(() => b.record({ text: "x" }), /source is required/);
+  assert.throws(() => b.record({ text: "x", source: "s", supersedes: first.id }), /already replaced/);
+  assert.equal(b.find({ query: "x" }).length, 0, "a rejected entry is not kept");
+});
+
+test("claims respect dependencies, are exclusive across connections and expire", async (t) => {
+  const file = path.join(await dir(t), "b.sqlite");
+  let now = 1_000_000;
+  const a = board(t, { now: () => now }, file), other = board(t, { now: () => now }, file);
+  const one = a.addTask({ title: "one", maxAttempts: 2 });
+  const two = a.addTask({ title: "two", dependsOn: [one.id] });
+  assert.equal(a.addTask({ title: "one" }).id, one.id);
+  assert.equal(two.ready, false);
+  const claim = a.claim({ leaseSeconds: 10 })!;
+  assert.equal(claim.id, one.id);
+  assert.equal(other.claim(), null, "taken, and the next task is blocked");
+  now += 9_000; a.renew({ token: claim.token, leaseSeconds: 10 });
+  now += 9_000; assert.equal(other.claim(), null);
+  now += 2_000;
+  const again = other.claim({ leaseSeconds: 10 })!;
+  assert.equal(again.attempts, 2);
+  await assert.rejects(a.complete({ token: claim.token, evidence: "late" }), /expired or is not valid/);
+  now += 11_000;
+  assert.equal(a.tasks()[0]!.status, "failed", "attempts are limited");
+  assert.equal(a.review(one.id, false).status, "open");
+  assert.throws(() => a.addTask({ title: "x", dependsOn: [99] }), /does not exist/);
+});
+
+test("a task closes only when its check passes", async (t) => {
+  const cwd = await dir(t), b = board(t, { cwd });
+  b.addTask({ title: "checked", check: node("process.exit(require('fs').existsSync('ok') ? 0 : 4)") });
+  const next = b.addTask({ title: "after", dependsOn: [1] });
+  const failed = await b.complete({ token: b.claim()!.token, evidence: "I promise it works" });
+  assert.equal(failed.task.status, "open"); assert.match(failed.task.evidence!, /exit code 4/);
+  await writeFile(path.join(cwd, "ok"), "");
+  assert.equal((await b.complete({ token: b.claim()!.token })).task.status, "done");
+  const manual = b.claim()!;
+  assert.equal(manual.id, next.id);
+  await assert.rejects(b.complete({ token: manual.token }), /evidence is required/);
+  assert.equal((await b.complete({ token: manual.token, evidence: "see log" })).task.status, "submitted");
+  assert.equal(b.review(next.id, true).status, "done");
+});
+
+test("scripts can use the board, and restricted boards cannot define or run checks", async (t) => {
+  const file = path.join(await dir(t), "b.sqlite");
+  const b = board(t, {}, file), limited = board(t, { allowChecks: false, runChecks: false }, file);
+  const { result } = await runWorkflow<any>(`export const meta = { name: 'b', description: 'b' }
+await board.record({ text: 'fact', source: 'x' }); await board.addTask({ title: 't' })
+const job = await board.claim({ owner: 'me' })
+return [(await board.find({})).length, job.owner, (await board.complete({ token: job.token, evidence: 'e' })).task.status]`,
+  { runner: new ScriptedAgentRunner(() => ""), board: (action, payload) => b.call(action, payload) });
+  assert.deepEqual(result, [1, "me", "submitted"]);
+  assert.throws(() => limited.addTask({ title: "bad", check: ["true"] }), /only be set from the command line/);
+  b.addTask({ title: "host check", check: ["true"] });
+  await assert.rejects(limited.complete({ token: limited.claim()!.token }), /may not run here/);
+});
+
+test("budgets accept plain words without misreading ordinary text", () => {
+  assert.deepEqual(["500k", "+1.5m", "2000"].map(parseTokenBudget), [500_000, 1_500_000, 2000]);
+  for (const bad of ["0", "-5", "5x", "", "1e3"]) assert.throws(() => parseTokenBudget(bad), /--budget must be/);
+  assert.deepEqual(extractTokenBudget("audit the API +500k"), { task: "audit the API", budget: "500k" });
+  assert.deepEqual(extractTokenBudget("+1.5M: audit the API"), { task: "audit the API", budget: "1.5M" });
+  for (const same of ["why did we gain +5k users today", "add +500 to x", "C+5kb"]) assert.deepEqual(extractTokenBudget(same), { task: same });
+});
+
+test("compose returns only a valid strict script and explains rejections to the agent", async () => {
+  const good = "export const meta = { name: 'g', description: 'd' }\nreturn agent('x')";
+  const prompts: string[] = [];
+  const replies = ["not a script", `${good} + Date.now()`, good];
+  const runner = new ScriptedAgentRunner((call) => { prompts.push(call.prompt); return { script: replies[prompts.length - 1] }; });
+  assert.equal((await composeScript("do it", runner, process.cwd())).script, good);
+  assert.match(prompts[2]!, /rejected: strict mode does not allow Date\.now/);
+  await assert.rejects(composeScript("x", new ScriptedAgentRunner(() => ({ script: "bad" })), process.cwd()), /no valid script after 3/);
+});
+
+test("the example in the authoring guide is valid and runs", async () => {
+  const guide = await readFile("docs/authoring.md", "utf8");
+  const script = /```js\n([\s\S]*?)```/.exec(guide)![1]!;
+  parseWorkflowScript(script); assertStrictScript(script);
+  const runner = new ScriptedAgentRunner((call) => {
+    if (call.options.label?.startsWith("Build context")) return { overview: "o", files: [] };
+    return call.phase === "Verify" ? { refuted: false, reason: "" } : { bugs: ["b"] };
+  });
+  const cwd = await mkdtemp(path.join(tmpdir(), "guide-"));
+  try {
+    await mkdir(path.join(cwd, "src/routes"), { recursive: true });
+    await writeFile(path.join(cwd, "src/routes/a.ts"), ""); await writeFile(path.join(cwd, "src/auth.ts"), "");
+    const { result } = await runWorkflow<any>(script, { runner, cwd, args: { files: ["a", "b"] }, strict: true });
+    assert.equal(result.confirmed.length, 2); assert.deepEqual(result.failed, []);
+  } finally { await rm(cwd, { recursive: true, force: true }); }
+});
+
+test("bench scores each mode against known answers", async () => {
+  const rows = await runBench((cwd) => ({
+    async run(call, _signal, onMeta) {
+      onMeta?.({ sessionId: "s", outputTokens: 1, usage: { input: 10, cachedInput: 0, cacheWrite: 0, output: 1 } });
+      if (call.options.label?.startsWith("Build context")) return { overview: "o", files: [{ path: "module1.mjs", notes: "n" }] };
+      const [, own, next] = /from (\S+) and limit = LIMIT from (\S+?)\. /.exec(call.prompt)!;
+      const [, a, b] = /x \* (\d+) \+ (\d+)/.exec(await readFile(path.join(cwd, own!), "utf8"))!;
+      return { value: 7 * Number(a) + Number(b), limit: call.forkFrom ? 0 : Number(/LIMIT = (\d+)/.exec(await readFile(path.join(cwd, next!), "utf8"))![1]) };
+    },
+    async prime() { return "base"; },
+  }));
+  assert.deepEqual(rows.map((row) => [row.mode, row.correct, row.calls]), [["fresh", 6, 6], ["pack", 6, 7], ["fork", 0, 7]]);
+  assert.equal(rows[0]!.usage.input, 60);
+});
+
+test("MCP exposes safe defaults and widens them only by option", async (t) => {
+  await home(t);
+  const cwd = await dir(t), launched: { args: string[]; env: NodeJS.ProcessEnv }[] = [];
+  await mkdir(path.join(cwd, ".claude/workflows"), { recursive: true });
+  await writeFile(path.join(cwd, ".claude/workflows/local.js"), "export const meta = { name: 'local', description: 'd' }\nreturn 1");
+  const launch = async (args: string[], options: { env: NodeJS.ProcessEnv }) => { launched.push({ args, env: options.env }); return { runId: "wf_x", pid: 1, log: "" }; };
+  const server = (options = {}) => { const made = new WorkflowMcpServer({ cwd, version: "1", launch, ...options }); t.after(() => made.close()); return made; };
+  const call = async (s: WorkflowMcpServer, name: string, args: object = {}) => {
+    const { result, error } = await s.handle({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args as Record<string, unknown> } }) as any;
+    return error ? { error: error.message } : result.isError ? { error: result.content[0].text } : JSON.parse(result.content[0].text);
+  };
+  const safe = server();
+  assert.equal((await call(safe, "ask", { task: "--config evil +200k" })).runId, "wf_x");
+  assert.deepEqual(launched[0]!.args.slice(-3), ["--budget=200000", "--", "--config evil"]);
+  assert.equal(launched[0]!.env.CODEX_WORKFLOW_BOARD_CHECKS, "0");
+  assert.ok(!(await call(safe, "list_workflows")).some((item: any) => item.name === "local"));
+  assert.match((await call(safe, "run_workflow", { name: "local" })).error, /no workflow named/);
+  assert.match((await call(safe, "run_workflow", { script: "x" })).error, /unknown argument: script/);
+  assert.match((await call(safe, "add_task", { title: "t", check: ["rm"] })).error, /unknown argument: check/);
+  assert.match((await call(safe, "constructor")).error, /Unknown tool/);
+  assert.match((await call(safe, "workflow_status", { runId: "../../etc" })).error, /no such run/);
+  const open = server({ allowScripts: true });
+  assert.equal((await call(open, "run_workflow", { name: "local", args: { a: 1 } })).runId, "wf_x");
+  assert.ok(launched[1]!.args.includes("--config"));
+  assert.match((await call(open, "run_workflow", { script: "export const meta = { name: 'a', description: 'b' }\nreturn process.env" })).error, /strict mode/);
+  await call(safe, "record_finding", { text: "shared", source: "s" });
+  assert.equal((await call(open, "find_findings", { query: "shar" }))[0].author, "mcp");
+});
+
+test("MCP speaks newline-delimited JSON-RPC", async (t) => {
+  await home(t);
+  const input = new PassThrough(), output = new PassThrough();
+  let text = ""; output.on("data", (chunk) => { text += chunk; });
+  const serving = serveMcp({ cwd: await dir(t), version: "9" }, input, output);
+  input.end(["{bad", '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}',
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}', '{"jsonrpc":"2.0","id":2,"method":"tools/list"}', '{"jsonrpc":"2.0","id":3,"method":"nope"}'].join("\n"));
+  await serving;
+  const replies = text.trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(replies.length, 4);
+  assert.equal(replies.find((item) => item.id === null).error.code, -32700);
+  assert.equal(replies.find((item) => item.id === 1).result.protocolVersion, "2024-11-05");
+  assert.ok(replies.find((item) => item.id === 2).result.tools.length >= 12);
+  assert.equal(replies.find((item) => item.id === 3).error.code, -32601);
+});
+
+test("the CLI runs in the background, waits, and reports a dead run", async (t) => {
+  const data = await dir(t), cwd = await dir(t);
+  const run = (...args: string[]) => exec(process.execPath, [cli, ...args], { cwd, env: { ...process.env, CODEX_WORKFLOW_HOME: data, CODEX_WORKFLOW_FAKE_AGENT: "1", PATH: `${cwd}:${process.env.PATH}` } });
+  // Stands in for the desktop notifier so the test does not raise real notices.
+  await writeFile(path.join(cwd, "notify-send"), `#!/bin/sh\nprintf '%s\\n' "$@" > ${JSON.stringify(path.join(cwd, "notice"))}\n`);
+  await chmod(path.join(cwd, "notify-send"), 0o755);
+  await writeFile(path.join(cwd, "w.js"), "export const meta = { name: 'w', description: 'd' }\nawait agent('a')\nreturn { spent: budget.total }");
+  const started = JSON.parse((await run("run", "w.js", "--detach", "--json", "--budget", "2k")).stdout);
+  const waited = JSON.parse((await run("wait", started.runId, "--json", "--timeout", "30")).stdout);
+  assert.deepEqual([waited.state, waited.result], ["completed", { spent: 2000 }]);
+  for (let i = 0; i < 50 && !(await readFile(path.join(cwd, "notice"), "utf8").catch(() => "")); i++) await new Promise((r) => setTimeout(r, 100));
+  assert.match(await readFile(path.join(cwd, "notice"), "utf8"), /Workflow completed[\s\S]*wf_/);
+  await assert.rejects(run("run", "missing.js", "--detach"), /not found/);
+  await writeFile(path.join(data, "runs", "wf_dead.json"), JSON.stringify({ runId: "wf_dead", name: "d", status: "running", source: "inline", startedAt: 1 }));
+  await assert.rejects(run("wait", "wf_dead"), (error: any) => error.code === 1 && /interrupted/.test(error.stdout));
+  await notifyFinished("n", "id", "completed", path.join(cwd, "missing-notifier"));
+});
+
+test("the CLI manages the board and task queue", async (t) => {
+  const data = await dir(t), cwd = await dir(t);
+  const run = async (...args: string[]) => JSON.parse((await exec(process.execPath, [cli, ...args, "--json"], { cwd, env: { ...process.env, CODEX_WORKFLOW_HOME: data } })).stdout);
+  await run("board", "add", "uses sqlite", "--source", "board.ts", "--kind", "decision");
+  assert.equal((await run("board", "sqlite"))[0].kind, "decision");
+  await run("tasks", "add", "first", "--check", JSON.stringify(node("process.exit(0)")));
+  await run("tasks", "add", "second", "--after", "1");
+  const { token } = await run("tasks", "claim");
+  assert.equal((await run("tasks", "complete", token)).task.status, "done");
+  assert.equal((await run("tasks"))[0].ready, true);
+  assert.ok(boardPath(data, cwd).startsWith(path.join(data, "boards")));
+});

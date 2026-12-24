@@ -13,6 +13,7 @@ import type { SandboxMode, ThreadOptions } from "@openai/codex-sdk";
 import { defaultWorkflowDirs, WorkflowController } from "../controller.js";
 import { WorkflowAbortError, WorkflowInputError } from "../errors.js";
 import { parseWorkflowScript } from "../parser.js";
+import { assertStrictScript } from "../strict.js";
 import { FileRunStore, type RunnerConfig, type RunRecord } from "../run-store.js";
 import { acquireRunLock, type RunLock } from "../run-lock.js";
 import type {
@@ -45,10 +46,14 @@ import { AgentControls, openControl, type RunControl } from "./control.js";
 import { FileWorkflowJournal } from "../journal.js";
 import { protectReplayWrites, replayJournal } from "./replay.js";
 import { observeCall, type AgentCall } from "./snapshot.js";
-import { builtInAskPath, isUltracodeAgentLimit } from "./ultracode.js";
+import { builtInAskPath, isUltracodeAgentLimit, projectRoot } from "./ultracode.js";
+import { parseTokenBudget, extractTokenBudget } from "../budget.js";
+import type { Board } from "../board.js";
+import { notifyFinished, takeNotifyFlag } from "./detach.js";
+import { parseCheckArgv } from "./check.js";
 import type { Implementation } from "./implementation.js";
 import { agentTypeResolver } from "../agent-types.js";
-import { formatUsage } from "../usage.js";
+import { addUsage, EMPTY_USAGE, formatUsage } from "../usage.js";
 import type { UsagePricing } from "../types.js";
 
 const exec = promisify(execFile);
@@ -148,32 +153,20 @@ export async function implementCommand(task: string | undefined, flags: RunFlags
   }
 
   const cwd = path.resolve(flags.cwd ?? process.cwd());
+  const request = extractTokenBudget(task);
+  const budget = flags.budget ?? request.budget;
   const script = await readFile(implementationScript, "utf8");
-  return executeRun({ script, scriptPath: implementationScript, args: { task, maxAgents, design: !!flags.design } },
+  return executeRun({ script, scriptPath: implementationScript, args: { task: request.task, maxAgents, design: !!flags.design } },
     `wf_${randomId()}`, cwd, {
       config: implementationConfig,
       "max-agents": String(maxAgents),
       "agent-retries": "0",
       "no-web": true,
+      ...(budget ? { budget } : {}),
       ...(flags.json && { json: true }),
       ...(flags.quiet && { quiet: true }),
       ...(flags["no-progress"] && { "no-progress": true }),
     }, { implementation: { check } });
-}
-
-function parseCheckArgv(raw: string): string[] {
-  const message = '--check requires an argument array such as \'["npm","test"]\'.';
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw new WorkflowInputError(message);
-  }
-  if (!Array.isArray(parsed) || typeof parsed[0] !== "string" || !parsed[0].trim() ||
-      !parsed.every(arg => typeof arg === "string" && !arg.includes("\0"))) {
-    throw new WorkflowInputError(message);
-  }
-  return parsed;
 }
 
 /** `codex-workflow run <file>` */
@@ -351,6 +344,8 @@ async function executeRun(
   }
   let control: RunControl | undefined;
   let implementation: Implementation | undefined;
+  let board: Promise<Board> | undefined;
+  const notify = takeNotifyFlag();
   let lockReleased = false;
   const releaseRunLock = async (): Promise<void> => {
     if (lockReleased) return;
@@ -360,6 +355,8 @@ async function executeRun(
     } finally {
       try {
         await implementation?.close();
+        // A board that failed to open has already been reported to the script that asked for it.
+        (await board?.catch(() => undefined))?.close();
       } finally {
         await runLock.release();
       }
@@ -402,6 +399,9 @@ async function executeRun(
       ...(declaredPhases ? { declaredPhases } : {}),
       ...(input.args !== undefined ? { args: input.args } : {}),
       ...(originalPath ? { scriptPath: snapshotRecord ? originalPath : path.resolve(originalPath) } : {}),
+      // Kept from the start, so a resume that is killed loses neither the cost so far nor the reusable calls.
+      ...(options.resumeRecord?.usage ? { usage: options.resumeRecord.usage } : {}),
+      ...(options.resumeRecord?.agentCalls ? { agentCalls: options.resumeRecord.agentCalls } : {}),
     };
     const protectPriorRecordOnFailure = options.resumeRecord?.status === "completed";
     // Always persist a "running" snapshot at start — including on resume — so the on-disk record
@@ -440,11 +440,15 @@ async function executeRun(
     }
 
     const agentCalls = new Map<number, AgentCall>();
+    // A resumed run reports everything it has cost so far.
+    const priorUsage = options.resumeRecord?.usage ?? EMPTY_USAGE;
+    let usage = priorUsage;
     const logs: string[] = [];
     const phases = new Set<string>();
     const partial = (status: "failed" | "cancelled"): RunRecord => ({
       ...baseRecord, status, completedAt: Date.now(), logs, phases: [...phases],
       agentCount: agentCalls.size, agentCalls: [...agentCalls.values()],
+      usage,
     });
     const onProgress = (event: WorkflowProgressEvent): void => {
       observeCall(agentCalls, event);
@@ -462,6 +466,7 @@ async function executeRun(
       await eventLog.close();
       await server?.drainRun(runId);
       await eventLog.remove();
+      if (notify) await notifyFinished(baseRecord.name, runId, String(event.status));
     };
 
     // Ctrl-C handling: the first signal aborts the workflow (the runtime winds down in-flight Codex
@@ -513,13 +518,18 @@ async function executeRun(
           onProgress({ type: "log", message: "Replay boundary at agent " + index + ". Executing the remaining calls." });
         }) : journal,
         onProgress,
+        onUsage: (total) => { usage = addUsage(priorUsage, total); },
         ...(control ? { waitUntilRunning: control.waitUntilRunning } : {}),
         signal: abort.signal,
         persistDir: runsDir(dataDir),
         journalDir: journalDir(dataDir),
         ...numericOptions,
         // The implementation workflow assigns its own roles and checkouts.
-        ...(implementation ? {} : { resolveAgentType: agentTypeResolver(cwd) }),
+        ...(implementation ? {} : {
+          resolveAgentType: agentTypeResolver(cwd),
+          board: async (action: string, payload: unknown) =>
+            (await (board ??= openBoard(dataDir, cwd, runId, abort.signal))).call(action, payload),
+        }),
         contextDir: path.join(dataDir, "contexts"),
         reportDir: path.join(dataDir, "reports"),
         ...(strict ? { strict } : {}),
@@ -556,7 +566,7 @@ async function executeRun(
         agentCount: output.stats.agentCount,
         agentCalls: [...agentCalls.values()],
         cacheHits: output.stats.cacheHits,
-        usage: output.stats.usage,
+        usage,
         failureCount: output.stats.failures.length,
         // Promote failure detail into the record — the events file (its only other home) is about to be
         // deleted, and failed agents are never journaled, so this is where the viewer reads them from.
@@ -582,7 +592,7 @@ async function executeRun(
       if (interrupted || error instanceof WorkflowAbortError) {
         await runStore.save(
           protectPriorRecordOnFailure
-            ? { ...options.resumeRecord!, lastResume: { status: "cancelled", at: Date.now() } }
+            ? { ...options.resumeRecord!, usage, lastResume: { status: "cancelled", at: Date.now() } }
             : partial("cancelled"),
         );
         await finishEvents({ type: "run-finished", status: "cancelled" });
@@ -599,7 +609,7 @@ async function executeRun(
       const message = error instanceof Error ? error.message : String(error);
       await runStore.save(
         protectPriorRecordOnFailure
-          ? { ...options.resumeRecord!, lastResume: { status: "failed", error: message, at: Date.now() } }
+          ? { ...options.resumeRecord!, usage, lastResume: { status: "failed", error: message, at: Date.now() } }
           : { ...partial("failed"), error: message },
       );
       await finishEvents({ type: "run-finished", status: "failed", error: message });
@@ -640,7 +650,7 @@ function finishViewer(
 }
 
 /** `codex-workflow validate <file>` */
-export async function validateCommand(target: string | undefined, flags: { json?: boolean }): Promise<number> {
+export async function validateCommand(target: string | undefined, flags: { json?: boolean; strict?: boolean }): Promise<number> {
   if (!target) {
     process.stderr.write("error: `validate` requires a workflow file path\n");
     return 2;
@@ -654,6 +664,7 @@ export async function validateCommand(target: string | undefined, flags: { json?
   }
   try {
     const { meta } = parseWorkflowScript(script);
+    if (flags.strict) assertStrictScript(script);
     if (flags.json) {
       process.stdout.write(`${JSON.stringify({ valid: true, meta }, null, 2)}\n`);
     } else {
@@ -1100,6 +1111,20 @@ function resolveBackend(raw: string | undefined): AgentBackend {
   return assertOneOf(value, [...AGENT_BACKENDS], "provider backend") as AgentBackend;
 }
 
+/** Runs started through MCP may not define or run check commands unless the server allows it. */
+async function openBoard(dataDir: string, cwd: string, runId: string, signal: AbortSignal): Promise<Board> {
+  const { Board, boardPath } = await import("../board.js");
+  const root = projectRoot(cwd);
+  const checks = process.env.CODEX_WORKFLOW_BOARD_CHECKS !== "0";
+  return new Board(boardPath(dataDir, root), { cwd: root, author: runId, repeats: true, allowChecks: checks, runChecks: checks, signal });
+}
+
+/** Runner for built-in commands that only read. `--config` replaces the bundled read-only config. */
+export async function readOnlyRunner(cwd: string, flags: RunFlags): Promise<WorkflowRunnerResolver> {
+  const config = flags.config ? path.resolve(flags.config) : fileURLToPath(new URL("../../workflows/readonly.config.mjs", import.meta.url));
+  return buildAgentRunnerResolver(cwd, flags, workflowDataDir(), await loadProviderConfig(config));
+}
+
 /** Snapshots the provider config + run default a run used so `resume` reloads the same routing. */
 function resolveRunnerConfig(flags: RunFlags, loaded?: LoadedProviderConfig): RunnerConfig {
   const config: RunnerConfig = {};
@@ -1155,8 +1180,7 @@ function parseControllerNumericFlags(flags: RunFlags): ControllerNumericOptions 
   if (concurrency !== undefined) options.concurrency = concurrency;
   const maxAgents = parseNumericFlag("--max-agents", flags["max-agents"], { min: 1 });
   if (maxAgents !== undefined) options.maxAgents = maxAgents;
-  const budget = parseNumericFlag("--budget", flags.budget, { min: 0, exclusiveMin: true });
-  if (budget !== undefined) options.tokenBudget = budget;
+  if (flags.budget !== undefined) options.tokenBudget = parseTokenBudget(flags.budget);
   const idleTimeout = parseNumericFlag("--idle-timeout", flags["idle-timeout"], { min: 0 });
   if (idleTimeout !== undefined) options.workflowIdleTimeoutMs = idleTimeout;
   // `--agent-retries <n>` → agentMaxAttempts = n + 1 (n retries means n+1 total attempts).

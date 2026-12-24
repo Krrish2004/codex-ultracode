@@ -215,7 +215,8 @@ export class PiCliAgentRunner implements WorkflowAgentRunner {
 function optionsForCall(options: PiCliAgentRunnerOptions, call: WorkflowAgentCall): PiCliAgentRunnerOptions {
   const effort = call.options.effort;
   const readOnly = narrowSandbox("danger-full-access", call) === "read-only";
-  if (call.options.access?.network === false || call.options.access?.sandbox === "workspace-write") {
+  const { network, sandbox, webSearch, mcp } = call.options.access ?? {};
+  if (network === false || webSearch === false || (mcp !== undefined && mcp !== true) || sandbox === "workspace-write") {
     throw new WorkflowInputError("the pi backend cannot enforce this access limit; use read-only or a codex provider");
   }
   return {

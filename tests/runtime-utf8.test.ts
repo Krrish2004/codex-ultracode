@@ -43,7 +43,7 @@ test("Bun IPC preserves fragmented UTF-8 in large agent and nested requests, eve
   const runnerSources: string[] = [];
   const resolutions: unknown[] = [];
   t.mock.method(childProcess, "spawn", ((_command: string, args: string[]) => {
-    runnerSources.push(readFileSync(args[0]!, "utf8"));
+    runnerSources.push(readFileSync(args.at(-1)!, "utf8"));
     const child = controlledChild();
     const index = children.push(child) - 1;
     queueMicrotask(() => {

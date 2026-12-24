@@ -1,15 +1,23 @@
-import type { Ajv, ValidateFunction } from "ajv/dist/ajv.js";
+import { Ajv, type ValidateFunction } from "ajv/dist/ajv.js";
 import { WorkflowInputError } from "./errors.js";
 import type { JsonSchema } from "./types.js";
 
+const validators = new Map<string, ValidateFunction>();
+
 /** Reject a schema no agent could satisfy before any tokens are spent on it. */
-export function compileAgentSchema(ajv: Ajv, schema: unknown): ValidateFunction {
+export function compileAgentSchema(schema: unknown): ValidateFunction {
   if (!schema || typeof schema !== "object" || Array.isArray(schema)) {
     throw new WorkflowInputError("agent schema must be a JSON Schema object");
   }
   assertRequiredDeclared(schema as JsonSchema, "schema");
+  const key = JSON.stringify(schema);
+  const known = validators.get(key);
+  if (known) return known;
   try {
-    return ajv.compile(schema);
+    // A separate instance per schema, because one instance rejects a second schema with the same $id.
+    const validate = new Ajv({ allErrors: true, strict: false }).compile(schema);
+    validators.set(key, validate);
+    return validate;
   } catch (error) {
     throw new WorkflowInputError(`agent schema is invalid: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -29,4 +37,8 @@ function assertRequiredDeclared(schema: JsonSchema, where: string): void {
     if (child && typeof child === "object") assertRequiredDeclared(child, `${where}.${key}`);
   }
   if (schema.items && !Array.isArray(schema.items)) assertRequiredDeclared(schema.items, `${where}[]`);
+}
+
+export function describeSchemaErrors(errors: ValidateFunction["errors"]): string {
+  return (errors ?? []).map((error) => `data${error.instancePath} ${error.message ?? "is invalid"}`).join(", ") || "No errors";
 }

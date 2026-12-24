@@ -54,16 +54,16 @@ const patterns = (() => {
   async function untilDry({ find, key = show, dryRounds = 2, maxRounds = 10 }) {
     need(typeof find === "function", "untilDry() needs a find function");
     const seen = new Set(), items = [];
-    let dry = 0, round = 0;
-    while (dry < dryRounds && round < maxRounds) {
+    let dry = 0, round = 0, failed = 0;
+    while (dry < dryRounds && failed < dryRounds && round < maxRounds) {
       const found = await find(round++, items.slice());
-      if (!Array.isArray(found)) { log("Search round " + round + " returned no list."); dry++; continue; }
+      if (!Array.isArray(found)) { log("Search round " + round + " returned no list."); failed++; continue; }
       const fresh = found.filter((item) => { const id = key(item); if (seen.has(id)) return false; seen.add(id); return true; });
       items.push(...fresh);
       dry = fresh.length ? 0 : dry + 1;
     }
     const complete = dry >= dryRounds;
-    if (!complete) log("Search stopped at the " + maxRounds + "-round limit. More results may exist.");
+    if (!complete) log("Search stopped " + (failed >= dryRounds ? "after failed rounds" : "at the " + maxRounds + "-round limit") + ". More results may exist.");
     return { items, rounds: round, complete };
   }
 

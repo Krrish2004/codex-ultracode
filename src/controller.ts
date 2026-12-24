@@ -102,11 +102,13 @@ export class WorkflowController {
   }
 }
 
+/** Set for runs that must not load scripts from the project, not even through a nested workflow() call. */
+export const USER_WORKFLOWS_ONLY_ENV = "CODEX_WORKFLOW_USER_ONLY";
+
 export function defaultWorkflowDirs(cwd: string, homeDir: string = os.homedir()): WorkflowRegistryDirectory[] {
-  return [
-    { dir: path.join(cwd, ".claude", "workflows"), source: "project" },
-    { dir: path.join(homeDir, ".claude", "workflows"), source: "user" },
-  ];
+  const user: WorkflowRegistryDirectory = { dir: path.join(homeDir, ".claude", "workflows"), source: "user" };
+  if (process.env[USER_WORKFLOWS_ONLY_ENV] === "1") return [user];
+  return [{ dir: path.join(cwd, ".claude", "workflows"), source: "project" }, user];
 }
 
 function controllerRunOptions(options: WorkflowControllerOptions): WorkflowControllerRunOptions {
@@ -119,6 +121,7 @@ function controllerRunOptions(options: WorkflowControllerOptions): WorkflowContr
   if (options.waitUntilRunning !== undefined) runOptions.waitUntilRunning = options.waitUntilRunning;
   if (options.agentControls !== undefined) runOptions.agentControls = options.agentControls;
   if (options.onProgress !== undefined) runOptions.onProgress = options.onProgress;
+  if (options.onUsage !== undefined) runOptions.onUsage = options.onUsage;
   if (options.bunPath !== undefined) runOptions.bunPath = options.bunPath;
   if (options.workflowIdleTimeoutMs !== undefined) runOptions.workflowIdleTimeoutMs = options.workflowIdleTimeoutMs;
   if (options.resolveAgentType !== undefined) runOptions.resolveAgentType = options.resolveAgentType;

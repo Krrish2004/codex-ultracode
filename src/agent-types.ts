@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { WorkflowInputError } from "./errors.js";
 import { EFFORT_LEVELS, type AgentDefinition, type AgentTypeResolver } from "./types.js";
 
 const MAX_DEFINITION_BYTES = 32 * 1024;
@@ -36,22 +37,57 @@ async function load(dirs: string[], name: string): Promise<AgentDefinition | und
 }
 
 export function parseAgentDefinition(name: string, text: string): AgentDefinition {
-  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(text);
-  const fields = new Map<string, string>();
-  for (const line of (match?.[1] ?? "").split(/\r?\n/)) {
-    const pair = /^([A-Za-z][\w-]*):\s*(.*)$/.exec(line);
-    if (pair) fields.set(pair[1]!, pair[2]!.trim().replace(/^(["'])(.*)\1$/, "$2"));
-  }
-  const tools = fields.get("tools")?.replace(/[[\]"']/g, "").split(",").map((tool) => tool.trim()).filter(Boolean);
-  const model = fields.get("model");
-  const effort = fields.get("effort");
+  const source = text.replace(/^\uFEFF/, "").trimStart();
+  const match = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n([\s\S]*))?$/.exec(source);
+  // Ignoring settings that cannot be read could give a read-only agent write access.
+  if (!match && source.startsWith("---")) throw new WorkflowInputError(`agent definition ${name} has settings that could not be read`);
+  const fields = parseFrontmatter(name, match?.[1] ?? "");
+  const tools = toolList(name, "tools", fields.get("tools"));
+  const denied = toolList(name, "disallowedTools", fields.get("disallowedtools"));
+  const model = scalar(fields.get("model"));
+  const effort = scalar(fields.get("effort"));
   return {
     name,
-    instructions: (match?.[2] ?? text).trim(),
-    // An explicit tool list without a writing tool is a promise that the agent cannot edit.
-    readOnly: tools !== undefined && tools.length > 0 && !tools.some((tool) => WRITE_TOOLS.test(tool)),
+    instructions: (match ? match[2] ?? "" : source).trim(),
+    // A tool list without a writing tool, or a ban on one, is a promise that the agent cannot edit.
+    readOnly: (tools !== undefined && !tools.some(canWrite)) || (denied?.some(canWrite) ?? false) ||
+      scalar(fields.get("permissionmode")) === "plan",
     ...(model && model !== "inherit" ? { model } : {}),
     ...(effort && (EFFORT_LEVELS as readonly string[]).includes(effort) ? { effort } : {}),
     hash: createHash("sha256").update(text).digest("hex").slice(0, 16),
   };
+}
+
+/** Top-level keys with a plain value, an inline list or an indented list. Other nesting is kept as raw lines. */
+function parseFrontmatter(agent: string, source: string): Map<string, string[]> {
+  const fields = new Map<string, string[]>();
+  let current: string[] | undefined;
+  for (const line of source.split(/\r?\n/)) {
+    if (!line.trim() || /^\s*#/.test(line)) continue;
+    const pair = /^["']?([A-Za-z][\w-]*)["']?\s*:(?:\s+(.*))?$/.exec(line);
+    if (!pair && /^\s*["']?(tools|disallowedTools|permissionMode)["']?\s*:/i.test(line)) {
+      throw new WorkflowInputError(`agent definition ${agent} has a setting that could not be read: ${line.trim().slice(0, 80)}`);
+    }
+    if (pair) {
+      current = pair[2]?.trim() ? [pair[2]] : [];
+      fields.set(pair[1]!.toLowerCase(), current);
+    } else current?.push(line);
+  }
+  return fields;
+}
+
+const unquote = (value: string) => value.replace(/\s+#.*$/, "").trim().replace(/^(["'])(.*)\1$/, "$2");
+const scalar = (lines: string[] | undefined) => lines?.length ? unquote(lines[0]!) : undefined;
+const canWrite = (tool: string) => WRITE_TOOLS.test(tool.replace(/\(.*$/, ""));
+
+function toolList(agent: string, field: string, lines: string[] | undefined): string[] | undefined {
+  if (!lines) return undefined;
+  if (lines.length === 1 && /^\s*\[\s*\]\s*(#.*)?$/.test(lines[0]!)) return [];
+  const items = lines.flatMap((line) => line.replace(/^\s*-\s+/, "").replace(/\s+#.*$/, "").replace(/[[\]]/g, "").split(/,(?![^(]*\))/))
+    .map(unquote).filter(Boolean);
+  // Guessing here could give a read-only agent write access.
+  if (!items.length || items.some((item) => !/^(\*|[A-Za-z][\w.:*-]*(\(.*\))?)$/.test(item))) {
+    throw new WorkflowInputError(`agent definition ${agent} has a "${field}" list that could not be read`);
+  }
+  return items;
 }

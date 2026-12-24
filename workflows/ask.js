@@ -8,6 +8,9 @@ if (!task) throw new Error('Provide a non-empty task.')
 
 const request = 'Work read-only. Never launch subagents or workflows. Report evidence and uncertainties.\n' +
   'Task: ' + JSON.stringify(task) + '\n'
+// Long reports go to a file. Later agents get the opening and its path, and can open the rest.
+const REPORT_LIMIT = 6000
+const shorten = report => report ? handoff(report, { limit: REPORT_LIMIT }) : report
 const text = value => typeof value === 'string' ? value.trim() : ''
 const decision = { provider: 'verify', model: 'gpt-6.3-astra' }
 const investigator = { provider: 'codex', model: 'gpt-6.2-sol' }
@@ -137,7 +140,7 @@ async function investigateNode(node, prerequisites) {
     '\nGive concise findings and cite file paths and lines where possible. Identify gaps. ' +
     'For design and decision tasks, explain the rationale and tradeoffs.\n' + evidenceFrom(prerequisites),
     { ...(node.kind === 'investigate' ? investigator : decision), label: node.id + ': ' + node.question }))
-  return { ...node, status: report ? 'completed' : 'failed', report: report || null }
+  return { ...node, status: report ? 'completed' : 'failed', report: await shorten(report) || null }
 }
 
 async function investigatePlan(nodes) {
@@ -191,7 +194,7 @@ async function repairEvidence(target, findings, verification) {
     '\nCite the sources you checked and flag anything you could not confirm.\n' +
     evidenceFrom({ findings: related, verification }),
     { ...investigator, label: 'Collect missing evidence for ' + target.taskId }))
-  return { ...target, report: report || null, issue: report ? null : 'The repair returned no evidence.' }
+  return { ...target, report: await shorten(report) || null, issue: report ? null : 'The repair returned no evidence.' }
 }
 
 async function answerFromPlan(nodes) {
@@ -267,7 +270,7 @@ const reports = await parallel(questions.map((question, index) => async () => {
     'Investigate this aspect if relevant to the original task: ' + JSON.stringify(question) +
     '\nGive concise findings and cite file paths and lines where possible. Identify gaps.',
     { ...worker, label: (index + 1) + '. ' + question })
-  return text(finding)
+  return shorten(text(finding))
 }))
 const findings = questions.map((question, i) => ({ question, report: reports[i] || null }))
 const missing = findings.filter(item => !item.report)

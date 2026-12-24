@@ -19,4 +19,8 @@ Use `runs` and `show RUN_ID` for history. Use `resume RUN_ID --snapshot` to repl
 
 Use `"$HOME/.local/bin/codex-workflow" tui` for the terminal dashboard or `"$HOME/.local/bin/codex-workflow" demo --json` for a result from simulated agents. The `codex-ultra` launcher adds **F6** for the project panel and **F7** for the project toggle. In the panel, **n** opens the question editor, **Tab** selects a role, **F8** in the question editor cycles the cap through 6, 12, 24 and 64 with Ultracode on, and **?** opens help. Closing the panel leaves runs active. The CLI supports `pause RUN_ID`, `continue RUN_ID`, `cancel RUN_ID`, `stop-agent RUN_ID INDEX` and `restart-agent RUN_ID INDEX`. Use `serve` when the user wants the web viewer.
 
+To write a custom workflow, first read `~/.local/share/codex-dynamic-workflows/docs/authoring.md`. It covers every function, shared context, handoffs, quality patterns, budgets and repeatable scripts. Check a script with `validate FILE --strict`. `compose -- "task"` has an agent write one.
+
+Add `--detach` to `run`, `ask`, `implement` or `resume` to work in the background, then use `wait RUN_ID`. Use `board` for findings and decisions shared between runs, and `tasks` for a lasting queue whose items close only when their check passes. A task's check runs on the host, so add one only when the user authorized that command. `mcp` serves the same features to Codex as tools. `bench` makes real calls, so run it only when asked.
+
 The installed README, guide and examples are under `~/.local/share/codex-dynamic-workflows/`. Start with `examples/hello.js` for a custom parallel workflow. The bundled `examples/code-review.js` is reference material with unresolved placeholders.

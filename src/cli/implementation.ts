@@ -1,7 +1,5 @@
-import { spawn, type ChildProcess } from "node:child_process";
-import type { Readable } from "node:stream";
-import { setTimeout as delay } from "node:timers/promises";
 import type { JsonSchema, WorkflowAgentCall, WorkflowAgentMeta, WorkflowRunnerResolver } from "../types.js";
+import { runCheck, type Check } from "./check.js";
 import { GitStage } from "./git-stage.js";
 import { savePatch } from "./patch.js";
 
@@ -22,23 +20,13 @@ interface Diff {
   files: string[];
 }
 
-interface Check {
-  passed: boolean;
-  detail: string;
-  stdout: string;
-  stderr: string;
-}
-
 type AgentMeta = (meta: WorkflowAgentMeta) => void;
 type ResolveAt = (dir: string) => WorkflowRunnerResolver;
 
-const MAX_TASKS = 3;
+const MAX_TASKS = 16;
+const MAX_REPAIRS = 3;
 const MAX_TASK_FILES = 32;
 const MAX_TEXT_SIZE = 4_000;
-const CHECK_TIMEOUT_MS = 120_000;
-const CHECK_OUTPUT_BYTES = 64 * 1024;
-const CHECK_TERM_GRACE_MS = 400;
-const CHECK_KILL_GRACE_MS = 1000;
 
 const planSchema: JsonSchema = {
   type: "object",
@@ -95,7 +83,7 @@ function exactPath(value: unknown): value is string {
 function validatePlan(value: unknown): Task[] {
   const plan = objectResult(value, "plan");
   if (Object.keys(plan).length !== 1 || !Array.isArray(plan.tasks) || !plan.tasks.length || plan.tasks.length > MAX_TASKS) {
-    throw new Error("The implementation plan must contain one to three tasks");
+    throw new Error("The implementation plan must contain one to sixteen tasks");
   }
   const tasks: Task[] = [];
   const owners = new Map<string, string>();
@@ -129,103 +117,13 @@ function validateReview(value: unknown, tasks: Task[]): Review {
   return { approved, summary, repairTask };
 }
 
-function signalCheck(child: ChildProcess, signal: NodeJS.Signals | 0): boolean {
-  if (child.pid === undefined) return false;
-  const target = process.platform === "win32" ? child.pid : -child.pid;
-  try {
-    return process.kill(target, signal);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
-    throw error;
-  }
-}
-
-async function waitForCheckGroup(child: ChildProcess, duration: number): Promise<boolean> {
-  const until = performance.now() + duration;
-  while (signalCheck(child, 0)) {
-    if (performance.now() >= until) return false;
-    await delay(25);
-  }
-  return true;
-}
-
-async function terminateCheck(child: ChildProcess): Promise<void> {
-  try {
-    if (signalCheck(child, "SIGTERM") && !await waitForCheckGroup(child, CHECK_TERM_GRACE_MS)) {
-      signalCheck(child, "SIGKILL");
-      if (!await waitForCheckGroup(child, CHECK_KILL_GRACE_MS)) {
-        throw new Error("check process group remained present after SIGKILL");
-      }
-    }
-  } finally {
-    child.stdout?.destroy();
-    child.stderr?.destroy();
-  }
-}
-
-function captureCheckOutput(stream: Readable, exceeded: () => void): () => string {
-  const chunks: Buffer[] = [];
-  let remaining = CHECK_OUTPUT_BYTES;
-  stream.on("data", (chunk: Buffer) => {
-    if (remaining > 0) chunks.push(chunk.subarray(0, remaining));
-    remaining -= chunk.length;
-    if (remaining < 0) exceeded();
-  });
-  return () => Buffer.concat(chunks).toString("utf8");
-}
-
-async function runCheck(argv: readonly string[], cwd: string, signal?: AbortSignal): Promise<Check> {
-  signal?.throwIfAborted();
-  const [program, ...args] = argv;
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
-  const child = spawn(program!, args, { cwd, env, detached: process.platform !== "win32", shell: false, stdio: ["ignore", "pipe", "pipe"] });
-  let spawnError: NodeJS.ErrnoException | undefined;
-  child.once("error", (error) => { spawnError = error; });
-  const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
-    child.once("close", (code, signal) => resolve({ code, signal }));
-  });
-  let stopReason: string | undefined;
-  let stopComplete!: () => void;
-  const stopped = new Promise<void>((resolve) => { stopComplete = resolve; });
-  const stop = (reason: string): void => {
-    if (stopReason !== undefined) return;
-    stopReason = reason;
-    void terminateCheck(child).catch((error: unknown) => {
-      stopReason += "; termination failed: " + String(error);
-    }).finally(stopComplete);
-  };
-  const abort = () => stop("cancelled");
-  const exceeded = () => stop("output exceeds " + CHECK_OUTPUT_BYTES + " bytes");
-  const stdout = captureCheckOutput(child.stdout, exceeded);
-  const stderr = captureCheckOutput(child.stderr, exceeded);
-  const timer = setTimeout(() => stop("timed out after " + CHECK_TIMEOUT_MS / 1000 + " seconds"), CHECK_TIMEOUT_MS);
-  signal?.addEventListener("abort", abort, { once: true });
-  try {
-    const result = await Promise.race([closed, stopped]);
-    if (!stopReason && signalCheck(child, 0)) stop("left background processes running");
-    if (stopReason) {
-      await stopped;
-      if (!result && !await Promise.race([closed, delay(CHECK_KILL_GRACE_MS, undefined, { ref: false })])) {
-        child.unref();
-        stopReason += "; timed out waiting for the check process to exit";
-      }
-    }
-    const detail = stopReason ?? (spawnError ? spawnError.code ?? spawnError.message
-      : result?.signal ? "terminated by " + result.signal : "exit code " + result?.code);
-    return { passed: !stopReason && !spawnError && result?.code === 0, detail, stdout: stdout(), stderr: stderr() };
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", abort);
-  }
-}
-
 /** Holds the worktrees and real diffs for one built-in implementation run. */
 export class Implementation {
   private tasks: Task[] = [];
   private readonly changes = new Map<string, Diff>();
   private verdict: Review | undefined;
   private approved: { diff: Diff; check?: Check } | undefined;
-  private repaired = false;
+  private repairs = 0;
 
   private constructor(
     private readonly stage: GitStage,
@@ -285,7 +183,7 @@ export class Implementation {
     const task = this.tasks.find((candidate) => candidate.id === id);
     if (!task) throw new Error("Implementation writer has no planned task");
     const prior = this.changes.get(id);
-    if ((!repair && prior) || (repair && (this.repaired || !prior || this.verdict?.repairTask !== id))) {
+    if ((!repair && prior) || (repair && (this.repairs >= MAX_REPAIRS || !prior || this.verdict?.repairTask !== id))) {
       throw new Error("Implementation writer cannot run for this task");
     }
     const dir = await this.stage.checkout();
@@ -301,7 +199,11 @@ export class Implementation {
       throw new Error("Implementation writer " + id + " produced no patch");
     }
     this.changes.set(id, diff);
-    if (repair) this.repaired = true;
+    if (repair) {
+      this.repairs++;
+      // Each repair needs its own fresh verdict.
+      this.verdict = undefined;
+    }
     return { completed: true, files: diff.files };
   }
 

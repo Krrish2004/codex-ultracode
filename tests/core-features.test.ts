@@ -8,7 +8,7 @@ import {
   CodexSdkAgentRunner, InMemoryWorkflowJournal, runWorkflow, ScriptedAgentRunner, WorkflowRegistry,
   type WorkflowAgentCall, type WorkflowAgentRunner, type WorkflowRunOptions,
 } from "../src/index.js";
-import { disabledMcpServers, narrowSandbox } from "../src/runners/access.js";
+import { listMcpServers, mcpOverrides, narrowSandbox } from "../src/runners/access.js";
 import { forkArgs } from "../src/runners/codex-fork.js";
 import { buildPrompt } from "../src/runners/codex-sdk.js";
 import { priceUsage } from "../src/usage.js";
@@ -99,6 +99,7 @@ test("context packs read once, refresh only changed files and survive a resume",
 test("the first call for a context starts before the others", async () => {
   const events: string[] = [];
   const runner: WorkflowAgentRunner = {
+    reportsResponding: true,
     async run(item, _signal, onMeta) {
       events.push(`start ${item.prompt}`);
       await new Promise((resolve) => setTimeout(resolve, 60));
@@ -139,7 +140,7 @@ for (const e of [{type:"thread.started",thread_id:"child"},{type:"item.completed
 `);
   await chmod(command, 0o755);
   const metas: any[] = [];
-  const runner = new CodexSdkAgentRunner({ command, cwd, mcpServers: ["one", "two"], mcp: ["one"], sandboxMode: "workspace-write",
+  const runner = new CodexSdkAgentRunner({ command, cwd, mcpServers: { configured: ["one", "two"], bundled: ["plug"] }, mcp: ["one"], sandboxMode: "workspace-write",
     pricing: { input: 1, cachedInput: 0.1, output: 10 } });
   const result = await runner.run(call({ forkFrom: "parent", sharedContext: "SECRET-CONTEXT",
     options: { effort: "low", access: { sandbox: "read-only" }, schema: { type: "object", properties: { v: { type: "number" } } } } }), undefined, (meta) => metas.push(meta));
@@ -147,7 +148,7 @@ for (const e of [{type:"thread.started",thread_id:"child"},{type:"item.completed
   const saved = JSON.parse(await readFile(record, "utf8"));
   const text = saved.args.join(" ");
   assert.match(text, /--sandbox read-only/); assert.match(text, /model_reasoning_effort="low"/);
-  assert.match(text, /mcp_servers\.two\.enabled=false/); assert.doesNotMatch(text, /mcp_servers\.one/);
+  assert.match(text, /mcp_servers\.two\.enabled=false/); assert.doesNotMatch(text, /mcp_servers\.one/); assert.match(text, /features\.plugins=false/);
   assert.deepEqual(saved.args.slice(-3), ["--", "parent", "-"]);
   assert.doesNotMatch(saved.stdin, /SECRET-CONTEXT/, "the parent session already holds the context");
   assert.equal(saved.schema.additionalProperties, false);
@@ -165,8 +166,13 @@ test("effort, access and agent types reach the backend and only narrow access", 
   assert.equal(seen[0].sandboxMode, "read-only"); assert.equal(seen[0].modelReasoningEffort, "low");
   assert.equal(seen[0].networkAccessEnabled, false); assert.equal(seen[0].webSearchEnabled, false); assert.equal(seen[0].webSearchMode, undefined);
   await assert.rejects(run("return agent('x', { effort: 'huge' })", { runner }), /effort must be one of/);
-  assert.deepEqual(disabledMcpServers(["a", "b", "codex-workflow"], undefined, ["a"]), ["b", "codex-workflow"]);
-  assert.throws(() => disabledMcpServers(["a"], ["typo"]), /unknown MCP server/);
+  const servers = { configured: ["a", "b.c", "codex-workflow"], bundled: ["p", "q"] };
+  const off = ["features.plugins=false", "features.apps=false"];
+  assert.deepEqual(mcpOverrides(servers), ["mcp_servers.codex-workflow.enabled=false"]);
+  assert.deepEqual(mcpOverrides(servers, undefined, ["a"]), ['mcp_servers={"b.c"={enabled=false}}', "mcp_servers.codex-workflow.enabled=false", ...off]);
+  assert.ok(!mcpOverrides(servers, ["p", "q"]).includes(off[0]!));
+  assert.throws(() => mcpOverrides(servers, ["p"]), /all of these or none/);
+  assert.throws(() => mcpOverrides(servers, ["typo"]), /unknown MCP server/);
 
   const cwd = await dir(t);
   await mkdir(path.join(cwd, ".claude", "agents"), { recursive: true });
@@ -220,4 +226,93 @@ return { j: [j.winner, j.value], r: r.map(x => [x.survives, x.verified]), d: [d.
 
 test("pricing counts cached input once", () => {
   assert.equal(priceUsage({ input: 1_000_000, cachedInput: 600_000, cacheWrite: 0, output: 0 }, { input: 2, cachedInput: 0.2, output: 1 }).costUsd, 0.92);
+});
+
+test("a resumed run repeats the same calls even after its files changed", async (t) => {
+  const cwd = await dir(t), contextDir = await dir(t);
+  await mkdir(path.join(cwd, ".claude/agents"), { recursive: true });
+  for (const name of ["x", "y", "z"]) await writeFile(path.join(cwd, `.claude/agents/${name}.md`), `${name} ${"pad ".repeat(name === "x" ? 6000 : 1)}`);
+  await writeFile(path.join(cwd, "a.ts"), "one"); await writeFile(path.join(cwd, "empty.ts"), "");
+  const order: string[][] = [];
+  const body = `const spec = { name: 'c', files: ['*.ts'] }
+const first = await context(spec)
+const made = await parallel(['x','y','z'].map(agentType => () => agent('do', { agentType, context: first })))
+await agent('edit a.ts')
+return [made, await agent('after', { context: await context(spec) })]`;
+  const go = async (journal: InMemoryWorkflowJournal) => {
+    const seen: string[] = [];
+    const runner = new ScriptedAgentRunner(async (item) => {
+      if (item.options.schema) return { overview: "o", files: [{ path: "./a.ts", notes: "notes " + order.length + seen.length }, { path: "empty.ts", notes: "" }] };
+      if (item.prompt === "edit a.ts") await writeFile(path.join(cwd, "a.ts"), "two");
+      return item.sharedContext ?? "ok";
+    });
+    const result = await run(body, { runner, cwd, contextDir, journal, runId: "same", resolveAgentType: agentTypeResolver(cwd, cwd),
+      onProgress: (event) => { if (event.type === "agent" && (event.state === "started" || event.state === "cached")) seen[event.index! - 1] = event.key!; } });
+    order.push(seen);
+    return { result, calls: runner.calls.length };
+  };
+  const journal = new InMemoryWorkflowJournal();
+  const first = await go(journal);
+  assert.equal(first.calls, 7, "two readings, three roles, one edit and one follow-up");
+  for (let i = 0; i < 5; i++) {
+    const again = await go(journal);
+    assert.equal(again.calls, 0); assert.deepEqual(again.result.result, first.result.result);
+    assert.deepEqual(order.at(-1), order[0], "calls keep their numbers");
+  }
+});
+
+test("mistyped access limits are rejected and read-only definitions stay read-only", async () => {
+  const runner = new ScriptedAgentRunner(() => "ok");
+  for (const access of ["'read-only'", "{ sandBox: 'read-only' }", "{ network: 'no' }", "{ mcp: 'x' }"]) {
+    await assert.rejects(run(`return agent('x', { access: ${access} })`, { runner }), /access/, access);
+  }
+  const readOnly = (front: string) => parseAgentDefinition("n", `---\n${front}\n---\nbody`).readOnly;
+  assert.equal(readOnly("tools:\n  - Read\n  - Grep # search"), true);
+  assert.equal(readOnly("tools:\n- Read\n- Write"), false);
+  assert.equal(readOnly("disallowedTools: Write, Edit"), true);
+  assert.equal(readOnly('tools: ["Read", "Bash(git log:*, git diff:*)"]'), true);
+  assert.equal(readOnly("description: writes"), false);
+  assert.throws(() => readOnly("tools:"), /could not be read/);
+  const offline = call({ options: { access: { network: false } } });
+  assert.equal(narrowSandbox("danger-full-access", offline), "workspace-write");
+  assert.equal(narrowSandbox("read-only", offline), "read-only");
+});
+
+test("MCP limits fail closed when Codex cannot list its servers", async (t) => {
+  const cwd = await dir(t), command = path.join(cwd, "codex");
+  await writeFile(command, `#!${process.execPath}\nconst off = process.argv.includes("features.plugins=false"); console.log(JSON.stringify([{ name: "a" }, ...(off ? [] : [{ name: "plug" }])]))`);
+  await chmod(command, 0o755);
+  assert.deepEqual(await listMcpServers(command, cwd, process.env), { configured: ["a"], bundled: ["plug"], own: [] });
+  const runner = new CodexSdkAgentRunner({ command: path.join(cwd, "none"), cwd, mcp: false });
+  await assert.rejects(runner.run(call()), /could not list its MCP servers/);
+});
+
+test("a fork that never starts falls back to sending the context", async () => {
+  const from: (string | undefined)[] = [];
+  const runner: WorkflowAgentRunner = {
+    async run(item) { from.push(item.forkFrom); if (item.forkFrom) throw new Error("no such command"); return item.sharedContext; },
+    async prime(_call, _signal, onMeta) { onMeta?.({ outputTokens: 4 }); return "base"; },
+  };
+  const { result, logs } = await run("return [await agent('a', { context: 's', fork: true }), await agent('b', { context: 's', fork: true }), budget.spent()]", { runner, agentMaxAttempts: 1 });
+  assert.deepEqual(from, ["base", undefined, undefined]);
+  assert.deepEqual(result.slice(0, 2), ["s", "s"]); assert.equal(result[2], 6);
+  assert.match(logs.join(), /could not fork/);
+});
+
+test("agents of a failed nested workflow are cancelled", async () => {
+  const registry = new WorkflowRegistry();
+  registry.register("export const meta = { name: 'bad', description: 'd' }\nagent('slow'); await agent('quick'); throw new Error('broken')", "built-in");
+  let stopped = false;
+  const runner: WorkflowAgentRunner = { run: (item, signal) => item.prompt !== "slow" ? new Promise((done) => setTimeout(done, 50, "ok"))
+    : new Promise((_resolve, reject) => signal!.addEventListener("abort", () => { stopped = true; reject(new Error("aborted")); })) };
+  const { result } = await run("const r = await parallel([() => workflow('bad')]); return [r, await agent('next')]", { runner, resolveWorkflow: buildWorkflowResolver(registry) });
+  assert.deepEqual(result, [[null], "ok"]); assert.equal(stopped, true);
+});
+
+test("schemas can share an $id, and failed searches are not reported as complete", async () => {
+  const runner = new ScriptedAgentRunner(() => '{"v":1}');
+  const schema = "{ $id: 'x', type: 'object', properties: { v: { type: 'number' } } }";
+  assert.deepEqual((await run(`return parallel([1, 2].map(i => () => agent('a' + i, { schema: ${schema} })))`, { runner })).result, [{ v: 1 }, { v: 1 }]);
+  assert.equal((await run("return (await patterns.untilDry({ find: async () => null })).complete", { runner })).result, false);
+  await assert.rejects(run("return Temporal.Now.instant()", { runner, strict: true }), /strict mode/);
 });

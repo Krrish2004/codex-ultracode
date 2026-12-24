@@ -3,18 +3,19 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { Ajv } from "ajv/dist/ajv.js";
 import { atomicWriteFile } from "./atomic-file.js";
-import { ContextPacks } from "./context-pack.js";
+import { ContextPacks, type InOrder } from "./context-pack.js";
 import { WorkflowAbortError, WorkflowAgentCapError, WorkflowBudgetExceededError, WorkflowInputError } from "./errors.js";
 import { cloneJournalResult, journalEntryFromCall, workflowAgentCacheKey } from "./journal.js";
 import { parseWorkflowScript } from "./parser.js";
 import { PATTERNS_SOURCE } from "./patterns.js";
-import { compileAgentSchema } from "./schema-check.js";
+import { compileAgentSchema, describeSchemaErrors } from "./schema-check.js";
 import { assertStrictScript, STRICT_GLOBALS_SOURCE } from "./strict.js";
 import { addUsage, EMPTY_USAGE } from "./usage.js";
 import { EFFORT_LEVELS } from "./types.js";
 import type {
+  AgentAccess,
+  AgentDefinition,
   AgentUsage,
   ContextRef,
   AgentFailure,
@@ -113,9 +114,10 @@ interface RunContext {
   options: WorkflowRunOptions;
   emitLog: (message: unknown) => void;
   recordPhase: (title: unknown) => void;
-  runAgent: (prompt: unknown, options?: unknown) => Promise<unknown>;
+  /** `scope` ends the call early, for example when the nested workflow that made it has ended. */
+  runAgent: (prompt: unknown, options?: unknown, scope?: AbortSignal) => Promise<unknown>;
   runNestedWorkflow: (nameOrRef: unknown, args: unknown, callerDepth: number) => Promise<unknown>;
-  runService: (type: string, payload: ChildRequestMessage["payload"]) => Promise<unknown>;
+  runService: (type: string, payload: ChildRequestMessage["payload"], scope?: AbortSignal) => Promise<unknown>;
 }
 
 interface BunChildOptions {
@@ -125,7 +127,8 @@ interface BunChildOptions {
   idleTimeoutMs: number | null;
   emitLog: (message: unknown) => void;
   recordPhase: (title: unknown) => void;
-  runAgent: (prompt: unknown, options?: unknown) => Promise<unknown>;
+  /** `scope` ends the call early, for example when the nested workflow that made it has ended. */
+  runAgent: (prompt: unknown, options?: unknown, scope?: AbortSignal) => Promise<unknown>;
   runNestedWorkflow: (nameOrRef: unknown, args: unknown, callerDepth: number) => Promise<unknown>;
   runService: RunContext["runService"];
   spent: () => number;
@@ -136,7 +139,6 @@ interface BunChildRequestHooks {
   requestSettled: () => void;
 }
 
-const ajv = new Ajv({ allErrors: true, strict: false });
 const IPC_PREFIX = "__CODEX_WORKFLOW_IPC__";
 const INITIAL_SPENT_ENV = "CODEX_WORKFLOW_INITIAL_SPENT";
 
@@ -225,8 +227,18 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
     runNestedWorkflow: () => Promise.reject(new Error("runNestedWorkflow not initialized")),
     runService: () => Promise.reject(new Error("runService not initialized")),
   };
-  const packs = new ContextPacks(ctx.cwd, options.contextDir, runId, (prompt, opts) => ctx.runAgent(prompt, opts), emitLog);
+  const inOrder = createTurnstile();
+  const packs = new ContextPacks(ctx.cwd, options.contextDir, runId, async (prompt, opts, scope, revise) => {
+    try {
+      return await startAgent(prompt, normalizeAgentOptions(opts), undefined, scope ?? ctx.agentSignal, revise);
+    } catch (error) {
+      // Same rule as agent(): what rejects here is a cap, budget, abort or routing failure.
+      if (error instanceof Error) fatalErrors.add(error);
+      throw error;
+    }
+  }, emitLog, inOrder);
   const warmUp = createWarmUp();
+  const cannotFork = new WeakSet<WorkflowAgentRunner>();
   const primed = new WeakMap<WorkflowAgentRunner, Map<string, Promise<string>>>();
   const loggedWarnings = new Set<string>();
   const warnOnce = (message: string) => {
@@ -234,13 +246,33 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
     loggedWarnings.add(message);
     emitLog(message);
   };
-  const recordUsage = (usage: AgentUsage | undefined) => { state.usage = addUsage(state.usage, usage); };
+  const recordUsage = (usage: AgentUsage | undefined) => {
+    state.usage = addUsage(state.usage, usage);
+    options.onUsage?.(state.usage);
+  };
 
-  ctx.runAgent = async (prompt: unknown, rawOptions: unknown = {}) => {
+  ctx.runAgent = async (prompt: unknown, rawOptions: unknown = {}, scope = ctx.agentSignal) => {
     throwIfAborted();
     const taskPrompt = requireString(prompt, "agent prompt");
     const requested = normalizeAgentOptions(rawOptions);
-    const definition = requested.agentType ? await options.resolveAgentType?.(requested.agentType) : undefined;
+    // Checked before the call is counted or paid for.
+    if (requested.schema !== undefined) compileAgentSchema(requested.schema);
+    const { agentType } = requested;
+    const { resolveAgentType } = options;
+    // Replay matches calls by number, so loading a definition must not change the order they are numbered in.
+    return inOrder(agentType && resolveAgentType ? () => resolveAgentType(agentType) : undefined,
+      (definition) => startAgent(taskPrompt, requested, definition, scope));
+  };
+
+  /** Assigns the call's number before its first await. */
+  const startAgent = async (
+    taskPrompt: string, requested: WorkflowAgentOptions, definition: AgentDefinition | undefined, runSignal: AbortSignal,
+    revise?: () => Promise<string>,
+  ): Promise<unknown> => {
+    const throwIfAborted = () => {
+      if (runSignal.aborted) throw new WorkflowAbortError();
+    };
+    throwIfAborted();
     const context = typeof requested.context === "string" ? packs.register(requested.context) : requested.context;
     const sharedContext = context ? packs.text(context) : undefined;
     if (requested.fork && !context) throw new WorkflowInputError("agent({ fork: true }) also needs context");
@@ -251,8 +283,6 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
       ...(definition?.effort && !requested.effort ? { effort: definition.effort } : {}),
       ...(definition?.model && !requested.model && !requested.provider ? { model: definition.model } : {}),
     };
-    // Checked before the call is counted or paid for.
-    if (agentOptions.schema !== undefined) compileAgentSchema(ajv, agentOptions.schema);
     if (state.agentCount >= ctx.maxAgents) {
       throw new WorkflowAgentCapError(
         `Workflow agent() call cap reached (${ctx.maxAgents}). This usually means a loop using budget.remaining() never terminates because no token budget was set — remaining() returns Infinity when budget.total is null. Add a hard iteration cap to the loop, or pass a token budget.`,
@@ -274,10 +304,11 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
     // cache. A user-set label is part of the caller's identity and stays in the key. The display/journal
     // label keeps its index.
     const cacheKeyOptions = userLabel ? callOptions : omitKey(callOptions, "label");
-    const cacheKey = workflowAgentCacheKey({
-      prompt: taskPrompt, options: cacheKeyOptions, ...(definition ? { definition: definition.hash } : {}),
+    const keyFor = (text: string) => workflowAgentCacheKey({
+      prompt: text, options: cacheKeyOptions, ...(definition ? { definition: definition.hash } : {}),
     });
-    const call: WorkflowAgentCall = {
+    let cacheKey = keyFor(taskPrompt);
+    let call: WorkflowAgentCall = {
       prompt: taskPrompt,
       options: callOptions,
       index,
@@ -290,9 +321,9 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
 
     return limiter(async () => {
       throwIfAborted();
-      if (options.waitUntilRunning) await options.waitUntilRunning(ctx.agentSignal);
+      if (options.waitUntilRunning) await options.waitUntilRunning(runSignal);
       throwIfAborted();
-      const liveDetail = { index, key: cacheKey, prompt: taskPrompt, options: callOptions };
+      let liveDetail = { index, key: cacheKey, prompt: taskPrompt, options: callOptions };
       options.onProgress?.(agentProgress(label, assignedPhase, "started", liveDetail));
 
       throwIfAborted();
@@ -314,6 +345,15 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
         return result;
       }
 
+      if (revise) {
+        const prompt = await revise();
+        cacheKey = keyFor(prompt);
+        call = { ...call, prompt, cacheKey };
+        liveDetail = { ...liveDetail, key: cacheKey, prompt };
+        options.onProgress?.(agentProgress(label, assignedPhase, "started", liveDetail));
+        throwIfAborted();
+      }
+
       const maxAttempts = ctx.agentMaxAttempts;
       let runner: WorkflowAgentRunner | undefined;
       let lastMessage = "";
@@ -321,7 +361,7 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
       let manualRestarts = 0;
       for (let attempt = 1; attempt <= maxAttempts;) {
         // An operator may pause while the journal is read or during retry backoff.
-        if (options.waitUntilRunning) await options.waitUntilRunning(ctx.agentSignal);
+        if (options.waitUntilRunning) await options.waitUntilRunning(runSignal);
         throwIfAborted();
         if (budgetExhausted()) {
           emitLog(`agent ${label} skipped: workflow token budget exhausted`);
@@ -337,9 +377,9 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
         throwIfAborted();
 
         const activeAttempt = options.agentControls?.begin(
-          runId, index, ctx.agentSignal, manualRestarts < MAX_MANUAL_AGENT_RESTARTS,
+          runId, index, runSignal, manualRestarts < MAX_MANUAL_AGENT_RESTARTS,
         );
-        const signal = activeAttempt?.signal ?? ctx.agentSignal;
+        const signal = activeAttempt?.signal ?? runSignal;
         let acceptingMeta = true;
         let sessionId: string | undefined;
         let backend: string | undefined;
@@ -376,11 +416,21 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
         try {
           const active = runner;
           runPromise = (async () => {
-            const forkFrom = context && agentOptions.fork ? await primeSession(active, call, signal, onMeta) : undefined;
-            if (context && !forkFrom) {
-              warm = await warmUp.enter(active, `${context.hash}:${agentOptions.effort ?? ""}`, signal);
-            }
-            const raw = await active.run(forkFrom ? { ...call, forkFrom } : call, signal, onMeta);
+            const runPlain = async () => {
+              // Backends that cannot say when a response begins would only be slowed down by waiting.
+              if (context && active.reportsResponding) {
+                warm = await warmUp.enter(active, `${context.hash}:${agentOptions.effort ?? ""}`, signal);
+              }
+              return active.run(call, signal, onMeta);
+            };
+            const forkFrom = context && agentOptions.fork && !cannotFork.has(active) ? await primeSession(active, call, signal) : undefined;
+            const raw = await (forkFrom === undefined ? runPlain() : active.run({ ...call, forkFrom }, signal, onMeta).catch((error: unknown) => {
+              // With a session, the fork itself worked and this is an ordinary failure.
+              if (signal.aborted || sessionId) throw error;
+              cannotFork.add(active);
+              warnOnce(`could not fork a session (${errorMessage(error)}); sending the shared context instead`);
+              return runPlain();
+            }));
             if (signal.aborted) return undefined;
             try {
               return normalizeAgentResult(raw, agentOptions.schema);
@@ -426,7 +476,7 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
           lastMessage = error instanceof Error ? error.message : String(error);
           if (attempt < maxAttempts && !budgetExhausted()) {
             emitLog(`agent ${label} attempt ${attempt}/${maxAttempts} failed: ${lastMessage}; retrying`);
-            await abortableDelay(retryBackoffMs(attempt), ctx.agentSignal);
+            await abortableDelay(retryBackoffMs(attempt), runSignal);
           }
           attempt++;
           restarting = false;
@@ -481,7 +531,7 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
 
   /** Opens one shared session per runner, context and effort. Falls back to a normal call when it cannot. */
   const primeSession = async (
-    runner: WorkflowAgentRunner, call: WorkflowAgentCall, signal: AbortSignal, onMeta: (meta: WorkflowAgentMeta) => void,
+    runner: WorkflowAgentRunner, call: WorkflowAgentCall, signal: AbortSignal,
   ): Promise<string | undefined> => {
     if (!runner.prime) {
       warnOnce("fork is not supported by this backend; sending the shared context with each call instead");
@@ -492,15 +542,19 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
     const key = JSON.stringify([(call.options.context as ContextRef).hash, call.options.effort ?? null, call.options.access ?? null]);
     let session = sessions.get(key);
     if (!session) {
-      // Usage belongs to the call that opened the session. Its session id must not replace the call's own.
-      session = runner.prime(call, agentSignal, ({ usage, outputTokens, warning }) => onMeta({
-        ...(usage ? { usage } : {}), ...(outputTokens !== undefined ? { outputTokens } : {}), ...(warning ? { warning } : {}),
-      }));
-      sessions.set(key, session);
-      session.catch(() => { if (sessions.get(key) === session) sessions.delete(key); });
+      // Shared by several calls, so its cost belongs to the run and it outlives the call that asked first.
+      const opened = runner.prime(call, agentSignal, ({ usage, outputTokens, warning }) => {
+        recordUsage(usage);
+        state.spent += outputTokens ?? 0;
+        if (warning) warnOnce(warning);
+      });
+      session = opened;
+      sessions.set(key, opened);
+      inFlight.add(opened);
+      opened.catch(() => { if (sessions.get(key) === opened) sessions.delete(key); }).finally(() => inFlight.delete(opened));
     }
     try {
-      return await session;
+      return await untilAborted(session, signal);
     } catch (error) {
       if (signal.aborted) throw error;
       warnOnce(`could not open a session to fork (${errorMessage(error)}); sending the shared context instead`);
@@ -508,9 +562,9 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
     }
   };
 
-  ctx.runService = async (type, payload) => {
+  ctx.runService = async (type, payload, scope) => {
     throwIfAborted();
-    if (type === "context") return packs.build(payload.value);
+    if (type === "context") return packs.build(payload.value, scope);
     if (type === "handoff") return writeHandoff(options.reportDir, runId, payload.value, payload.options);
     if (type === "board") {
       if (!options.board) throw new WorkflowInputError("board is not available in this run");
@@ -560,6 +614,20 @@ async function executeWorkflow(
   depth: number,
   phasePrefix: string | undefined,
 ): Promise<unknown> {
+  // Ends agents this script left running, so a failed nested workflow cannot keep spending.
+  const scope = new AbortController();
+  const signal = AbortSignal.any([ctx.agentSignal, scope.signal]);
+  const agents = new Set<Promise<unknown>>();
+  const track = <T>(work: Promise<T>): Promise<T> => {
+    if (depth > 0) {
+      agents.add(work);
+      work.catch(() => undefined).finally(() => agents.delete(work));
+    }
+    return work;
+  };
+  const nested = depth > 0 ? signal : undefined;
+  const runAgent = (prompt: unknown, options?: unknown) => track(ctx.runAgent(prompt, options, nested));
+  const runService: RunContext["runService"] = (type, payload) => track(ctx.runService(type, payload, nested));
   const tempDir = await mkdtemp(path.join(os.tmpdir(), "codex-workflow-bun-"));
   try {
     const name = meta.name;
@@ -579,13 +647,16 @@ async function executeWorkflow(
       idleTimeoutMs: resolveWorkflowIdleTimeout(ctx.options.workflowIdleTimeoutMs),
       emitLog: ctx.emitLog,
       recordPhase: ctx.recordPhase,
-      runAgent: ctx.runAgent,
+      runAgent,
       runNestedWorkflow: ctx.runNestedWorkflow,
-      runService: ctx.runService,
+      runService,
       spent: () => ctx.state.spent,
     };
     return await runBunChild(runnerPath, childOptions);
   } finally {
+    if (agents.size) ctx.emitLog(`workflow ${meta.name} ended with ${agents.size} agent(s) still running; cancelling them.`);
+    scope.abort();
+    await Promise.allSettled([...agents]);
     await rm(tempDir, { recursive: true, force: true });
   }
 }
@@ -818,7 +889,11 @@ try {
 }
 
 async function runBunChild(runnerPath: string, options: BunChildOptions): Promise<unknown> {
-  const child = spawn(options.bunPath, [runnerPath], {
+  // Bun would otherwise load bunfig.toml preloads and .env from the project, which agents and cloned
+  // repositories control, and run them on the host before the workflow starts.
+  const config = path.join(path.dirname(runnerPath), "bunfig.toml");
+  await writeFile(config, "");
+  const child = spawn(options.bunPath, [`--config=${config}`, "--no-env-file", runnerPath], {
     cwd: options.cwd,
     // Read the shared spend at spawn time, after the runner file has been written.
     env: { ...process.env, [INITIAL_SPENT_ENV]: String(options.spent()) },
@@ -1046,6 +1121,39 @@ function isFatalError(error: unknown): boolean {
     error instanceof WorkflowBudgetExceededError || (error instanceof Error && fatalErrors.has(error));
 }
 
+/** Lets callers prepare at the same time but start strictly in the order they arrived. */
+function createTurnstile(): InOrder {
+  let last: Promise<void> = Promise.resolve();
+  let waiting = 0;
+  return async (prepare, start) => {
+    if (!prepare && waiting === 0) return start(undefined as never);
+    const previous = last;
+    let release!: () => void;
+    last = new Promise((resolve) => { release = resolve; });
+    waiting++;
+    try {
+      const prepared = prepare?.();
+      // Observed below. Waiting for the turn first must not leave a rejection unhandled.
+      prepared?.catch(() => {});
+      await previous;
+      // Not awaited: the next caller may start as soon as this one has.
+      return start(await prepared as never);
+    } finally {
+      waiting--;
+      release();
+    }
+  };
+}
+
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(new WorkflowAbortError());
+    if (signal.aborted) return abort();
+    signal.addEventListener("abort", abort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
 interface WarmUpTurn { ready: () => void }
 
 /**
@@ -1106,7 +1214,27 @@ function normalizeAgentOptions(value: unknown): WorkflowAgentOptions {
   if (normalized.effort !== undefined && !(EFFORT_LEVELS as readonly string[]).includes(normalized.effort)) {
     throw new WorkflowInputError(`agent effort must be one of ${EFFORT_LEVELS.join(", ")}, got "${normalized.effort}"`);
   }
+  if (options.access !== undefined) assertAccess(options.access);
+  if (options.fork !== undefined && typeof options.fork !== "boolean") throw new WorkflowInputError("agent fork must be true or false");
   return normalized;
+}
+
+/** A misspelled limit would otherwise be ignored and leave the agent with full access. */
+function assertAccess(access: AgentAccess): void {
+  if (!access || typeof access !== "object" || Array.isArray(access)) {
+    throw new WorkflowInputError("agent access must be an object such as { sandbox: 'read-only' }");
+  }
+  const { sandbox, network, webSearch, mcp, ...unknown } = access;
+  if (Object.keys(unknown).length) throw new WorkflowInputError(`unknown agent access setting: ${Object.keys(unknown).join(", ")}`);
+  if (sandbox !== undefined && !["read-only", "workspace-write", "danger-full-access"].includes(sandbox)) {
+    throw new WorkflowInputError("access.sandbox must be read-only, workspace-write or danger-full-access");
+  }
+  for (const [name, value] of Object.entries({ network, webSearch })) {
+    if (value !== undefined && typeof value !== "boolean") throw new WorkflowInputError(`access.${name} must be true or false`);
+  }
+  if (mcp !== undefined && typeof mcp !== "boolean" && !(Array.isArray(mcp) && mcp.every((name) => typeof name === "string"))) {
+    throw new WorkflowInputError("access.mcp must be true, false or a list of server names");
+  }
 }
 
 function normalizeAgentResult(result: unknown, schema: JsonSchema | undefined): unknown {
@@ -1114,9 +1242,9 @@ function normalizeAgentResult(result: unknown, schema: JsonSchema | undefined): 
   if (result === null) return null;
   const value = typeof result === "string" ? parseJsonResult(result) : result;
   const normalized = stripNullOptionalFields(value, schema);
-  const validate = ajv.compile(schema);
+  const validate = compileAgentSchema(schema);
   if (!validate(normalized)) {
-    throw new WorkflowInputError(`StructuredOutput validation failure: ${ajv.errorsText(validate.errors)}`);
+    throw new WorkflowInputError(`StructuredOutput validation failure: ${describeSchemaErrors(validate.errors)}`);
   }
   return normalized;
 }

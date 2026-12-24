@@ -91,11 +91,48 @@ By default, `resume` resolves the original registered name or script path. `--sn
 "$HOME/.local/bin/codex-workflow" apply RUN_ID
 ```
 
-Start from a clean Git checkout with a committed HEAD and all tracked files visible. The built-in worktree path supports regular files. Repositories with tracked symlinks or submodules require another implementation path. `implement` creates detached temporary worktrees for planning, each writer, and integration review. The planner assigns up to three tasks with disjoint exact file paths. The runner checks the writers' actual diffs against those assignments and integrates their changes in a separate checkout. `--design` uses Astra for writers as well as planners and reviewers. `--max-agents` accepts 3 through 64 and defaults to 6. One repair and a second review are possible within the call budget.
+Start from a clean Git checkout with a committed HEAD and all tracked files visible. The built-in worktree path supports regular files. Repositories with tracked symlinks or submodules require another implementation path. `implement` creates detached temporary worktrees for planning, each writer, and integration review. The planner assigns up to 16 tasks with disjoint exact file paths. The call limit decides how many: 3 with the default of 6 calls, and up to `--max-agents` minus 4 with more. The runner checks the writers' actual diffs against those assignments and integrates their changes in a separate checkout. `--design` uses Astra for writers as well as planners and reviewers. `--max-agents` accepts 3 through 64 and defaults to 6. A rejected patch can be repaired and reviewed again up to three times within the call budget.
 
 Use `--check` only for a trusted executable authorized to run against generated changes. Pass its executable and arguments as a JSON array. The runner executes it on the host in the private integration worktree before the independent reviewer sees the patch. It inherits the host process’s access and environment, with `GIT_*` variables removed. The runner starts the specified executable directly. To use shell syntax, explicitly choose a shell as the executable. The check runs once per review with a two-minute timeout and must succeed while leaving the integrated patch intact. The run returns a path to the approved patch and check evidence, if supplied. Review the actual patch and result before applying. `apply` requires the original clean Git checkout at the same base commit and verifies patch integrity. It writes unstaged changes.
 
 For an interrupted implementation, start a fresh `implement` run. Implementation runs cannot use `resume`, `save`, or individual agent restart. The dedicated implementation command fails when its Git staging cannot proceed. Generic custom-script worktree isolation can fall back to the original working directory if a detached checkout cannot be created.
+
+## Background runs
+
+```bash
+"$HOME/.local/bin/codex-workflow" ask --mode ultra --detach --json -- "Trace retries +500k"
+"$HOME/.local/bin/codex-workflow" wait RUN_ID --timeout 600
+```
+
+`--detach` works with `run`, `ask`, `implement` and `resume`. It returns the run ID at once and shows a desktop notice when the run finishes. `wait` prints the result. A budget such as `+500k` or `+1.5m` at the start or end of an `ask` or `implement` task sets the output token limit. `--budget 500k` does the same for any run.
+
+## Write a workflow for one task
+
+`compose -- "task"` has one agent write a workflow script and checks it in strict mode. Add `--run` to see the script, approve it and run it with read-only agents. It needs a terminal. The agents are read-only, but the script itself runs as local code on your machine, so read it before you agree. The [authoring guide](authoring.md) covers every function, shared context, forking and the quality patterns.
+
+## Share findings and tasks
+
+```bash
+"$HOME/.local/bin/codex-workflow" board add --source src/retry.ts:40 --confidence 0.9 -- "Retries ignore cancellation"
+"$HOME/.local/bin/codex-workflow" board retries
+"$HOME/.local/bin/codex-workflow" tasks add --check '["npm","test"]' -- "Fix retry cancellation"
+"$HOME/.local/bin/codex-workflow" tasks claim
+"$HOME/.local/bin/codex-workflow" tasks complete TOKEN
+```
+
+The board and queue belong to the project and last between runs. A claim expires and returns to the queue if its worker disappears. A task closes only when its check exits with code 0. A task without a check waits for a person to run `tasks approve ID`. Checks run on your machine with your permissions.
+
+## Use it over MCP
+
+```bash
+codex mcp add codex-workflow -- "$HOME/.local/bin/codex-workflow" mcp
+```
+
+This lets Codex start, watch and stop workflows, and use the board, without shell commands. By default agents are read-only, only workflows from your home folder can start, and four can run at once. `--allow-scripts` also accepts inline and project scripts. `--allow-write` uses the project's own provider config. Scripts and config files are local code, so either flag gives the client the same access to your machine that you have. `--allow-checks` lets a completed task run its check command, with your environment variables. The end of a failed check's output is saved on the board, where agents can read it. Workflow agents never receive this server, so they cannot start more workflows.
+
+## Compare context methods
+
+`bench` measures fresh prompts, a shared context and a forked session on the same questions, with tokens, time and correctness. It makes real calls that count toward your usage. Forked sessions have not yet been confirmed to reuse the prompt cache, so measure before relying on `fork` to save tokens.
 
 ## Attribution and evidence
 

@@ -22,7 +22,7 @@ export interface RunLock {
 
 /** Best-effort per-run mutex so two resumes cannot race on the same record/events/journal namespace. */
 export async function acquireRunLock(runsDir: string, runId: string): Promise<RunLock> {
-  await mkdir(runsDir, { recursive: true });
+  await mkdir(runsDir, { recursive: true, mode: 0o700 });
   const lockPath = path.join(runsDir, `${sanitizeRunId(runId)}.lock`);
   const lock: LockFile = {
     runId,
@@ -98,4 +98,10 @@ function isPidAlive(pid: number): boolean {
 
 function isFileExistsError(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === "EEXIST";
+}
+
+/** Whether a live process still owns this run. */
+export async function isRunLockHeld(runsDir: string, runId: string): Promise<boolean> {
+  const lock = await readLock(path.join(runsDir, `${sanitizeRunId(runId)}.lock`));
+  return lock !== undefined && (lock.hostname !== os.hostname() || isPidAlive(lock.pid));
 }

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import type { RunFlags } from "./cli/commands.js";
 import { workflowDataDir } from "./paths.js";
@@ -9,6 +10,21 @@ const OPTIONS = {
   user: { type: "boolean" },
   snapshot: { type: "boolean" },
   strict: { type: "boolean" },
+  detach: { type: "boolean" },
+  timeout: { type: "string" },
+  run: { type: "boolean" },
+  rounds: { type: "string" },
+  kind: { type: "string" },
+  source: { type: "string" },
+  confidence: { type: "string" },
+  replaces: { type: "string" },
+  after: { type: "string" },
+  detail: { type: "string" },
+  owner: { type: "string" },
+  evidence: { type: "string" },
+  "allow-scripts": { type: "boolean" },
+  "allow-write": { type: "boolean" },
+  "allow-checks": { type: "boolean" },
   size: { type: "string" },
   check: { type: "string" },
   tui: { type: "boolean" },
@@ -51,6 +67,15 @@ Usage:
   codex-workflow save <runId> <name> [--user]   Save a script for project or user reuse
   codex-workflow implement [--design] [--check '["npm","test"]'] [--max-agents N] -- "task"
                                            Prepare a reviewed Git patch (default 6 agents)
+  codex-workflow compose [--run] -- "task" Write a workflow script for a task, and optionally run it read-only
+  codex-workflow wait <runId> [--timeout SECONDS]   Wait for a background run and print its result
+  codex-workflow board [query]             Search shared findings and decisions for this project
+  codex-workflow board add --source WHERE [--kind decision] [--confidence 0.8] [--replaces ID] -- "text"
+  codex-workflow tasks                     List this project's task queue
+  codex-workflow tasks add [--check '["npm","test"]'] [--after 1,2] -- "title"
+  codex-workflow tasks claim [ID] | complete <token> | release <token> | approve <ID> | reopen <ID>
+  codex-workflow mcp [--allow-scripts] [--allow-write] [--allow-checks]   Serve workflows and the board over MCP
+  codex-workflow bench [--rounds N]        Compare fresh, shared and forked context using real agents
   codex-workflow apply <runId>              Apply a reviewed patch to the unchanged checkout
   codex-ultra                              Launch Codex with F6 dashboard and F7 mode switch
   codex-workflow run <file|name> [options]   Run a workflow file or registered name
@@ -71,10 +96,12 @@ Run options:
   --config <path>            Provider config file (TS/JS); auto-discovers codex-workflow.config.* in cwd / data dir
   --provider <name>          Run-level default provider from the config (per-agent: agent({provider}))
   --size <size>              Advisory plan size: small, medium, large or unrestricted
+  --detach                   Run in the background and notify when finished (run, ask, implement, resume)
   --strict                   Reject clocks, randomness, imports and host access in the script
   --snapshot                 Resume using the run's saved script
   --concurrency <n>          Max concurrent agents (explicit limit 256)
-  --budget <tokens>          Token budget (estimate) shared across the run
+  --budget <tokens>          Output token budget shared across the run, such as 500k or 1.5m.
+                             Ask and implement also accept +500k at the start or end of the task.
   --max-agents <n>           Hard cap on total agent() calls. Custom workflows default to 1000.
                              Ultra ask accepts 4–64 and implement accepts 3–64. Both default to 6.
   --agent-retries <n>        Retries per agent. Defaults to 2 for custom runs and 0 for built-ins.
@@ -180,17 +207,49 @@ async function main(): Promise<number> {
     console.error("Use ask --size small|medium|large|unrestricted.");
     return 2;
   }
-  if (values.check !== undefined && command !== "implement") {
-    console.error("--check is available with implement.");
+  if (values.check !== undefined && command !== "implement" && command !== "tasks") {
+    console.error("--check is available with implement and tasks.");
     return 2;
   }
   if (values.snapshot && command !== "resume") {
     console.error("--snapshot is available with resume.");
     return 2;
   }
+  if (values.detach) {
+    if (!["run", "ask", "implement", "resume"].includes(command) || values.tui) {
+      console.error("--detach requires run, ask, implement or resume without --tui.");
+      return 2;
+    }
+    const { detachCommand } = await import("./cli/detach.js");
+    return detachCommand(command, process.argv.slice(2), values.json === true);
+  }
+  if (command === "wait") {
+    const { waitCommand } = await import("./cli/detach.js");
+    return waitCommand(target, values);
+  }
+  if (command === "board" || command === "tasks") {
+    const { boardCommand } = await import("./cli/board-command.js");
+    return boardCommand(command, positionals.slice(1), values);
+  }
+  if (command === "mcp") {
+    const { serveMcp } = await import("./mcp/server.js");
+    await serveMcp({
+      cwd: resolve(values.cwd ?? process.cwd()), version: readVersion().replace("codex-workflow ", ""),
+      allowScripts: values["allow-scripts"] === true, allowWrite: values["allow-write"] === true, allowChecks: values["allow-checks"] === true,
+    });
+    return 0;
+  }
+  if (command === "compose") {
+    const { composeCommand } = await import("./cli/compose.js");
+    return composeCommand(positionals.slice(1).join(" "), values);
+  }
+  if (command === "bench") {
+    const { benchCommand } = await import("./cli/bench.js");
+    return benchCommand(values);
+  }
   if (command === "implement" || command === "apply") {
     const allowed = command === "implement"
-      ? ["cwd", "json", "quiet", "no-progress", "design", "check", "max-agents"]
+      ? ["cwd", "json", "quiet", "no-progress", "design", "check", "max-agents", "budget"]
       : ["cwd", "json"];
     const unsupported = Object.keys(values).find(name => !allowed.includes(name));
     if (unsupported) {

@@ -242,3 +242,28 @@ test("aborting the check signals its child process and reaps the check before re
     }
   }
 });
+
+test("plans more than three tasks and repairs until approved, within the agent budget", async (t) => {
+  const ids = ["a", "b", "c", "d", "e"];
+  let reviews = 0;
+  const handler: Handler = async (dir, call) => {
+    const role = call.options.agentType!;
+    if (role === "implement:plan") return { tasks: ids.map((id) => task(id, `${id}.txt`)) };
+    if (role === "implement:review") {
+      reviews++;
+      return reviews <= 2 ? { approved: false, summary: `Fix round ${reviews}.`, repairTask: "c" } : approval;
+    }
+    const id = role.split(":").at(-1)!;
+    await writeFile(path.join(dir, `${id}.txt`), `${role} ${reviews}\n`);
+    return "Edited.";
+  };
+  const { calls, run } = await fixture(t, handler, { maxAgents: 12 });
+  const result = await run() as { patch: { files: string[] } };
+  assert.equal(result.patch.files.length, 5);
+  assert.equal(calls.length, 11, "one plan, five writers, three reviews and two repairs");
+
+  reviews = -10;
+  const never = await fixture(t, handler, { maxAgents: 20 });
+  await assert.rejects(never.run(), /rejected.*Fix round/i);
+  assert.equal(never.calls.length, 13, "repairs stop after three rounds");
+});

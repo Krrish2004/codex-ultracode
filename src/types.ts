@@ -160,6 +160,8 @@ export interface AgentFailure {
 
 export interface WorkflowAgentRunner {
   run(call: WorkflowAgentCall, signal?: AbortSignal, onMeta?: (meta: WorkflowAgentMeta) => void): Promise<unknown>;
+  /** This backend sends `responding`, so calls sharing a context can wait for the first one to warm the cache. */
+  readonly reportsResponding?: boolean;
   /** Ask the same session to correct a structured result that failed validation. */
   repair?(call: WorkflowAgentCall, sessionId: string, problem: string, signal?: AbortSignal, onMeta?: (meta: WorkflowAgentMeta) => void): Promise<unknown>;
   /** Open a session holding only the shared context, and return its id for forking. */
@@ -234,6 +236,8 @@ export interface WorkflowRunOptions {
   waitUntilRunning?: (signal: AbortSignal) => Promise<void>;
   /** Registry used by the live control socket to interrupt individual agent attempts. */
   agentControls?: AgentControls;
+  /** Receives the run's total usage each time it grows, including failed attempts. */
+  onUsage?: (total: AgentUsage) => void;
   onProgress?: (event: WorkflowProgressEvent) => void;
   journal?: WorkflowJournal;
   bunPath?: string;

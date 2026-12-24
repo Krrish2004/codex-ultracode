@@ -16,7 +16,9 @@ const maxAgents = args.maxAgents ?? 6;
 if (!Number.isSafeInteger(maxAgents) || maxAgents < 3 || maxAgents > 64) {
   throw new Error("args.maxAgents must be an integer from 3 through 64.");
 }
-const taskLimit = Math.min(3, maxAgents - 2);
+// Small budgets keep the original three tasks. Larger ones always leave room for one repair and review.
+const taskLimit = maxAgents <= 6 ? Math.min(3, maxAgents - 2) : Math.min(16, maxAgents - 4);
+const maxRepairs = 3;
 const request = "\nImplementation request: " + JSON.stringify(task);
 const reviewModel = { provider: "review", model: "gpt-6.3-astra" };
 const writeModel = args.design
@@ -70,10 +72,13 @@ if (failed.length) throw new Error("Implementation task failed: " + failed.map((
 phase("Verify");
 let review = await verify("Review integrated patch");
 if (!review) throw new Error("Implementation verification failed.");
-if (!review.approved && review.repairTask) {
-  if (plan.tasks.length + 4 > maxAgents) {
+// Plan, writers and the first review are already spent. Each round costs a repair and a review.
+let used = plan.tasks.length + 2;
+for (let round = 0; review && !review.approved && review.repairTask && round < maxRepairs; round++) {
+  if (used + 2 > maxAgents) {
     throw new Error(review.summary + " The agent budget does not allow repair and reverification.");
   }
+  used += 2;
   phase("Repair");
   const node = plan.tasks.find(({ id }) => id === review.repairTask);
   if (!node || (await write(node, review))?.completed !== true) throw new Error("Implementation repair failed. " + review.summary);
@@ -81,6 +86,6 @@ if (!review.approved && review.repairTask) {
   review = await verify("Review repaired patch");
 }
 if (!review?.approved) {
-  throw new Error("Implementation patch was rejected. " + (review?.summary ?? "The second verifier returned no verdict."));
+  throw new Error("Implementation patch was rejected. " + (review?.summary ?? "The verifier returned no verdict."));
 }
 return { approved: true, summary: review.summary, tasks: plan.tasks.map(({ id }) => id) };

@@ -4,6 +4,7 @@ import { WorkflowInputError } from "./errors.js";
 const HOST_NAMES = new Set([
   "Bun", "process", "require", "module", "exports", "globalThis", "global", "window", "self", "eval", "Function",
   "fetch", "WebSocket", "XMLHttpRequest", "Worker", "performance", "crypto", "setTimeout", "setInterval", "setImmediate",
+  "Temporal", "Intl", "AbortSignal", "Reflect",
   // Names used by the generated runner.
   "send", "finish", "request", "pendingRequests", "nextRequestId", "sharedSpent", "tokenBudget", "IPC_PREFIX", "stdinBuffer",
 ]);
@@ -31,6 +32,10 @@ export function assertStrictScript(script: string): void {
     }
     if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression) &&
         HOST_PROPERTIES.has(node.argumentExpression.text)) fail(node, `["${node.argumentExpression.text}"]`);
+    if (ts.isBindingElement(node)) {
+      const key = node.propertyName ?? node.name;
+      if ((ts.isIdentifier(key) || ts.isStringLiteralLike(key)) && HOST_PROPERTIES.has(key.text)) fail(node, key.text);
+    }
     if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "Date" && !node.arguments?.length) {
       fail(node, "new Date() without a value");
     }
