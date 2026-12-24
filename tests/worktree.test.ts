@@ -73,3 +73,28 @@ test("createDetachedWorktree removes the worktree when the agent leaves it clean
     await rm(repo, { recursive: true, force: true });
   }
 });
+
+test("createDetachedWorktree preserves the worktree when the agent committed its changes", async () => {
+  const repo = await makeGitRepo();
+  let dir: string | undefined;
+  try {
+    const worktree = await createDetachedWorktree(repo);
+    assert.ok(worktree, "expected a worktree to be created for a git repo");
+    dir = worktree.dir;
+    await exec("git", [
+      "-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com",
+      "commit", "--allow-empty", "-q", "-m", "agent work",
+    ]);
+
+    const metas: WorkflowAgentMeta[] = [];
+    await worktree.cleanup((meta) => metas.push(meta));
+
+    // `git status` is clean after a commit, but removing the worktree would orphan that commit.
+    assert.ok(existsSync(dir), "expected the worktree holding a new commit to survive cleanup");
+    assert.ok(metas.some((meta) => meta.worktreePreserved === true && meta.worktreePath === dir));
+  } finally {
+    if (dir) await rm(dir, { recursive: true, force: true });
+    await exec("git", ["-C", repo, "worktree", "prune"]).catch(() => {});
+    await rm(repo, { recursive: true, force: true });
+  }
+});

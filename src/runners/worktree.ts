@@ -31,6 +31,8 @@ export async function createDetachedWorktree(baseCwd: string): Promise<Worktree 
     await rm(dir, { recursive: true, force: true });
     return undefined;
   }
+  // Compared at cleanup: a commit leaves `git status` clean, but only this worktree's HEAD points to it.
+  const startHead = await readHead(dir);
   return {
     dir,
     cleanup: async (onMeta) => {
@@ -41,7 +43,7 @@ export async function createDetachedWorktree(baseCwd: string): Promise<Worktree 
         // Large maxBuffer: a big agent diff can produce far more than the 1MB default of --porcelain,
         // and an overflow throw would otherwise be caught below and misclassified as clean.
         const { stdout } = await exec("git", ["-C", dir, "status", "--porcelain"], { maxBuffer: 64 * 1024 * 1024 });
-        dirty = stdout.trim().length > 0;
+        dirty = stdout.trim().length > 0 || startHead === undefined || (await readHead(dir)) !== startHead;
       } catch {
         dirty = true; // Conservative: if status fails, preserve the worktree rather than destroy output.
       }
@@ -57,4 +59,14 @@ export async function createDetachedWorktree(baseCwd: string): Promise<Worktree 
       await rm(dir, { recursive: true, force: true });
     },
   };
+}
+
+/** Returns the checked-out commit, or undefined when it cannot be read. */
+async function readHead(dir: string): Promise<string | undefined> {
+  try {
+    const { stdout } = await exec("git", ["-C", dir, "rev-parse", "HEAD"]);
+    return stdout.trim() || undefined;
+  } catch {
+    return undefined;
+  }
 }

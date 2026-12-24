@@ -33,7 +33,7 @@ Build order: C, then A, B and D. Tick an item only when its tests pass.
 
 ## C. Problems to fix
 
-- [ ] 21. **Possible lost work.** A worktree whose agent committed its changes looks clean and is removed.
+- [x] 21. **Possible lost work.** A worktree whose agent committed its changes looks clean and is removed.
 - [ ] 22. **Late schema checks.** Reject invalid schemas before paying for an agent run.
 - [ ] 23. **Expensive JSON retries.** Ask the same session to correct its output instead of rerunning the task.
 - [ ] 24. **Nested failures.** A failed `workflow()` inside `parallel()` should become `null`, not stop the run.
