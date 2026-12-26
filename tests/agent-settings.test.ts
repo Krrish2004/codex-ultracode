@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { parseAgentSettings, resolveAgentSettings } from "../src/agent-settings.js";
+import { sessionPath } from "../src/cli/ultracode.js";
 import { WorkflowMcpServer } from "../src/mcp/server.js";
 
 test("model and effort inherit independently from all, phase, label and index", () => {
@@ -49,7 +50,7 @@ test("project settings round-trip between the CLI and MCP, with one-off override
   await call("ask",{task:"Review",agentSettings:{all:{effort:"medium"}}});
   assert.ok(argv.includes('--agent-settings={"all":{"effort":"medium"}}'));
   assert.deepEqual(await run("show"), settings);
-  const session = path.join(cwd, "session-agent-settings.json");
+  const session = sessionPath(cwd, "session-agent-settings");
   await writeFile(path.join(cwd, "project"), cwd);
   await writeFile(session, JSON.stringify({ all: { effort: "low" } }));
   const prior = process.env.CODEX_ULTRA_RUNTIME;
@@ -58,6 +59,10 @@ test("project settings round-trip between the CLI and MCP, with one-off override
   assert.equal(await run("compact"), 400000);
   assert.equal(await run("compact", "350000"), 350000);
   assert.deepEqual(await run("show"), {all:{effort:"low"}, autoCompactTokens:350000});
+  const neighbor = await promisify(execFile)(process.execPath, [path.resolve("dist/cli.js"), "agents", "show"], {
+    cwd, env: { ...process.env, CODEX_THREAD_ID: "other-chat" },
+  });
+  assert.deepEqual(JSON.parse(neighbor.stdout), {...settings, autoCompactTokens:350000});
   delete process.env.CODEX_ULTRA_RUNTIME;
   assert.deepEqual(await call("agent_settings", {}), {...settings, autoCompactTokens:350000});
   assert.equal(await run("compact", "default"), 400000);

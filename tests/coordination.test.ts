@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test, { type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { Board, boardPath } from "../src/board.js";
 import { extractTokenBudget, parseTokenBudget } from "../src/budget.js";
@@ -241,14 +242,16 @@ test("MCP dispatch controls use project ownership and acknowledge the actual sch
   t.after(() => control.close());
   const server = new WorkflowMcpServer({ cwd, version: "1" });
   t.after(() => server.close());
-  const send = async (action: string) => {
+  const send = async (action: string, threadId = "owner") => {
     const reply = await server.handle({ jsonrpc: "2.0", id: 1, method: "tools/call",
-      params: { name: "control_workflow", arguments: { runId, action } } }) as any;
+      params: { name: "control_workflow", _meta: { threadId }, arguments: { runId, action } } }) as any;
     return reply.result.content[0].text;
   };
-  await writeFile(record, JSON.stringify({ runId, cwd: other, status: "running" }));
+  await writeFile(record, JSON.stringify({ runId, cwd: other, status: "running", workflowSession: "thread:owner" }));
   assert.match(await send("pause"), /no such run/);
-  await writeFile(record, JSON.stringify({ runId, cwd, status: "running" }));
+  await writeFile(record, JSON.stringify({ runId, cwd, status: "running", workflowSession: "thread:owner" }));
+  assert.match(await send("pause", "neighbor"), /no such run/);
+  assert.match(await send("pause", ""), /no such run/);
   assert.equal(JSON.parse(await send("pause")).state, "paused");
   assert.match(await send("stop-agent"), /positive agent index/);
   assert.equal(JSON.parse(await send("continue")).state, "running");
@@ -288,4 +291,58 @@ test("the workflow authoring agent inherits project auto-compaction", async t =>
     return { script: "export const meta = {name:'sample',description:'test'}; return 1" };
   });
   assert.equal((await composeScript("compose", runner, cwd)).name, "sample");
+});
+
+test("same-project chats own separate live and finished lanes, dock targets, and history", { skip: process.platform === "win32" }, async t => {
+  const data = await home(t), cwd = await dir(t);
+  const { workflowLane, workflowSession } = await import("../src/cli/ultracode.js");
+  const { SnapshotReader } = await import("../src/cli/snapshot.js");
+  const { launchDetached, waitForRun } = await import("../src/cli/detach.js");
+  const server = new WorkflowMcpServer({
+    cwd, version: "1",
+    launch: (args, options) => launchDetached(args, {
+      ...options, cli, notify: false,
+      env: { ...options.env, CODEX_WORKFLOW_FAKE_AGENT: "1" },
+    }),
+  });
+  t.after(() => server.close());
+  const request = async (method: string, params: Record<string, unknown>) =>
+    (await server.handle({ jsonrpc: "2.0", id: 1, method, params }) as any).result;
+  const footer = async (id: string) => (await request("resources/read", {
+    uri: "ui://codex-workflow/footer",
+    _meta: { "com.openai/codex-statusline-state": { thread: { id, workspace: { cwd } } } },
+  })).contents[0].text;
+  const start = async (threadId: string) => {
+    const result = await request("tools/call", {
+      name: "ask", _meta: { threadId }, arguments: { task: threadId, parallel: false },
+    });
+    assert.ok(!result.isError, result.content[0].text);
+    return JSON.parse(result.content[0].text).runId as string;
+  };
+  const [a, b] = await Promise.all([start("left"), start("right")]);
+  for (const runId of [a, b]) assert.equal((await waitForRun(runId, { timeoutMs: 15000 })).state, "completed");
+  const left = workflowSession("left"), right = workflowSession("right");
+  // The final run record is written just before the completion meter.
+  for (let i = 0; i < 100; i++) {
+    if ((await workflowLane(cwd, left)).runId && (await workflowLane(cwd, right)).runId) break;
+    await delay(20);
+  }
+  const history = new SnapshotReader(data, left);
+  assert.deepEqual((await history.list()).map(r => r.runId), [a]);
+  assert.equal(await history.load(b), undefined);
+  assert.equal((await new SnapshotReader(data).list()).length, 2);
+  assert.equal((await workflowLane(cwd, left)).runId, a);
+  assert.equal((await workflowLane(cwd, right)).runId, b);
+  assert.match(await footer("right"), /◯  ask.*completed/);
+  assert.doesNotMatch(await footer("new"), /◯  /);
+  const control = await openControl(data, "active", () => {});
+  t.after(() => control.close());
+  await writeFile(path.join(data, "runs/active.lock"), "");
+  await writeFile(path.join(data, "runs/active.json"), JSON.stringify({
+    runId: "active", name: "left-only", workflowSession: left, cwd, status: "running", startedAt: Date.now(),
+  }));
+  assert.match(await footer("left"), /1 running.*left-only/);
+  assert.equal((await workflowLane(cwd, left)).runId, "active");
+  assert.doesNotMatch(await footer("right"), /left-only/);
+  assert.equal((await workflowLane(cwd, right)).runId, b);
 });

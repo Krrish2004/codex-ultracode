@@ -5,7 +5,7 @@ import { parseArgs } from "node:util";
 import { DEFAULT_AUTO_COMPACT_TOKENS, setAutoCompactTokens, parseAgentSettings, readAgentSettings, writeAgentSettings } from "./agent-settings.js";
 import type { RunFlags } from "./cli/commands.js";
 import { workflowDataDir } from "./paths.js";
-import { builtInCommand, modeCommand, PLAN_SIZES } from "./cli/ultracode.js";
+import { builtInCommand, modeCommand, PLAN_SIZES, projectRoot, workflowLane } from "./cli/ultracode.js";
 
 const OPTIONS = {
   "agent-settings": { type: "string" },
@@ -30,6 +30,7 @@ const OPTIONS = {
   size: { type: "string" },
   check: { type: "string" },
   fullscreen: { type: "boolean" },
+  lane: { type: "boolean" },
   tui: { type: "boolean" },
   short: { type: "boolean" },
   progress: { type: "boolean" },
@@ -65,7 +66,7 @@ Usage:
   codex-workflow config                   Manage workflow settings
   codex-workflow agents compact [N|default]   Inspect or set automatic context compaction
   codex-workflow agents [show|set|reset]  Project model and effort rules
-  codex-workflow tui [runId] [--fullscreen]  Inline workflow panel or full dashboard
+  codex-workflow tui [runId | --lane] [--fullscreen]  Inline workflow panel or full dashboard
   codex-workflow demo [--json]             Offline demo with five simulated agents
   codex-workflow self-test --live [--json]  Test parallel Codex agents and pause/continue with synthetic input
   codex-workflow ultracode [on|off|status|toggle]   Set automatic planning for this project
@@ -215,6 +216,10 @@ async function main(): Promise<number> {
     return command === undefined && !values.help ? 1 : 0;
   }
 
+  if (values.lane && (command !== "tui" || target !== undefined)) {
+    console.error("Use tui --lane without a run ID.");
+    return 2;
+  }
   if (command === "self-test") {
     if (!values.live || positionals.length !== 1 || Object.keys(values).some(name => name !== "live" && name !== "json")) {
       console.error("Usage: codex-workflow self-test --live [--json] (uses Codex usage)");
@@ -393,7 +398,9 @@ async function main(): Promise<number> {
     const args = process.argv.slice(2);
     const index = args.indexOf("--tui");
     if (index !== -1 && (args.indexOf("--") === -1 || index < args.indexOf("--"))) args.splice(index, 1);
-    return terminal(flags.cwd ?? process.cwd(), dashboard ? target : undefined, dashboard ? undefined : args, !!values.fullscreen);
+    const cwd = flags.cwd ?? process.cwd();
+    const runId = values.lane ? (await workflowLane(projectRoot(cwd))).runId : dashboard ? target : undefined;
+    return terminal(cwd, runId, dashboard ? undefined : args, !!values.fullscreen);
   }
   if (command === "ask" || command === "demo")
     return builtInCommand(command, positionals.slice(1).join(" "), flags);

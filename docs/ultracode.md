@@ -42,7 +42,7 @@ Routine investigation uses GPT-6.2-Sol at high effort. Planning, design and deci
 
 Use `codex-ultra --effort ultracode` or `codex-ultra --ultracode` to start with a temporary override.
 The setting belongs to that launcher and its project. A separate launcher can use another setting.
-Within the launch, `codex-workflow ultracode session on|off|toggle` changes only that override.
+Within a native chat, `codex-workflow ultracode session on|off|toggle` changes the current thread’s override. A new chat in the same launcher starts with the launcher or project default.
 Setting the project mode explicitly clears the current override and uses the new
 project default. The status JSON reports the effective state, session flag, keyword preference and size.
 
@@ -125,11 +125,15 @@ for known models. Model and effort are recorded for new calls; token counts requ
 
 Open `codex-workflow tui [RUN_ID]` in a terminal. It draws below the current prompt and leaves earlier terminal output visible. Press **z** to expand it or start with `--fullscreen`. The editor supports arrow keys, Home, End, Delete, Ctrl+A and Ctrl+E.
 
+When the native client shows a workflow below the empty prompt, press **↓** to highlight it. **Enter** opens its phases. **↑** or **Esc** clears the highlight without interrupting the turn. While you edit a draft or use history, the arrows keep their usual meaning.
+
+The footer prioritizes the most recently started active run in the current chat. When all runs stop, it shows the latest result for up to a minute. The panel retains that thread’s history across resumes. Older records without an owner are available through the standalone viewer outside Codex.
+
 In the launcher, type `/workflows` at the empty prompt and press Enter to open a dock below the conversation with up to 12 rows. On terminals with fewer than 12 usable rows it starts zoomed. Closing the dock leaves the Codex conversation and any detached workflows running.
 
 At 62 columns and seven panel rows or more, the workflow view places phases beside agents. Agent details keep the agent list visible beside the prompt, recent tool metadata and outcome. Smaller terminals use a single list. Older runs may lack timing or usage.
 
-The optional `codex-ultra` launcher adds a project-scoped panel through a private tmux session. Use `codex-ultra -C /path/to/project` to launch in a specific project. The launcher uses `~/.codex/codex-ultra.config.toml` when it is installed and you did not select a profile. Automatic routing is guided by instructions to the interactive agent. Sessions with custom developer instructions use explicit skill or CLI requests.
+The optional `codex-ultra` launcher adds a chat-scoped panel through a private tmux session. Use `codex-ultra -C /path/to/project` to launch in a specific project. The launcher uses `~/.codex/codex-ultra.config.toml` when it is installed and you did not select a profile. Automatic routing is guided by instructions to the interactive agent. Sessions with custom developer instructions use explicit skill or CLI requests.
 
 | Key | Action |
 | --- | --- |

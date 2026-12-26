@@ -168,3 +168,34 @@ for (const fullscreen of [false, true]) test(`the built ${fullscreen ? "full" : 
     assert.ok(output.lastIndexOf(restore) > entered, `Missing terminal cleanup ${JSON.stringify(restore)}`);
   }
 });
+
+test("tui --lane opens the launcher's own completed workflow without thread metadata", { timeout: 40_000 }, async t => {
+  const version = spawnSync("script", ["--version"], { encoding: "utf8", timeout: 2_000 });
+  if (!version.stdout?.includes("util-linux")) return t.skip("util-linux script is unavailable");
+  const cwd = await mkdtemp(path.join(tmpdir(), "workflow-lane-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const env = {
+    ...process.env, CODEX_WORKFLOW_HOME: cwd, CODEX_WORKFLOW_FAKE_AGENT: "1", CODEX_THREAD_ID: "",
+    SHELL: "/bin/sh", TERM: "xterm-256color", NO_COLOR: "1", PANEL_OPTIONS: "--lane --fullscreen",
+    WORKFLOW_PTY_NODE: process.execPath, WORKFLOW_PTY_CLI: CLI, CODEX_ULTRA_RUNTIME: "",
+  };
+  for (const chat of ["first-chat", "second-chat"]) {
+    env.CODEX_ULTRA_RUNTIME = path.join(cwd, chat);
+    const run = spawnSync(process.execPath, [CLI, "ask", "--json", "--mode", "direct", "--", chat],
+      { cwd, env, timeout: 12_000, encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+  }
+  env.CODEX_ULTRA_RUNTIME = path.join(cwd, "first-chat");
+  const child = spawn("script", ["-qefc", WRAPPER, "/dev/null"], { cwd, env, timeout: 10_000 });
+  let output = "";
+  child.stdout.setEncoding("utf8").on("data", chunk => {
+    output += chunk;
+    if (output.includes(PAINT_END) && child.stdin.writable) child.stdin.end("q");
+  });
+  const status = await new Promise<number | null>(resolve => child.once("close", resolve));
+  const frame = stripVTControlCharacters(output);
+  assert.equal(status, 0, frame);
+  assert.match(frame, /first-chat/);
+  assert.match(frame, /↑↓ Phases/);
+  assert.doesNotMatch(frame, /second-chat/);
+});

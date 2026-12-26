@@ -109,10 +109,25 @@ test("short progress shows live control metrics for the current project", { skip
     controls.push(await openControl(home, "foreign", () => {}));
     await controlRun(home, "paused", "pause");
     const { stdout } = await exec(process.execPath, [cli, "ultracode", "status", "--short", "--progress"], {
-      cwd, env: { ...process.env, CODEX_WORKFLOW_HOME: home, CODEX_ULTRA_RUNTIME: "" },
+      cwd, env: { ...process.env, CODEX_WORKFLOW_HOME: home, CODEX_ULTRA_RUNTIME: "", CODEX_THREAD_ID: "" },
     });
     assert.match(stdout.trim(), /^OFF · medium · 1 running, 1 paused · docs-demo [\p{L}\p{N} ]+ · ▰▰▱▱ 2\/4 · \d+s · 12\.3k tok$/u);
   } finally {
     await Promise.all(controls.map(control => control.close()));
   }
+});
+
+test("session toggles follow the chat across /new within a launcher", async t => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "ultra-threads-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await writeFile(path.join(cwd, "project"), cwd);
+  const mode = async (id: string, ...args: string[]) => JSON.parse((await exec(process.execPath,
+    [cli, "ultracode", ...args, "--json"], {
+      cwd, env: { ...process.env, CODEX_THREAD_ID: id, CODEX_WORKFLOW_HOME: cwd, CODEX_ULTRA_RUNTIME: cwd },
+    })).stdout);
+  await mode("one", "session", "on");
+  assert.equal((await mode("two", "status")).enabled, false);
+  assert.equal((await mode("one", "status")).enabled, true);
+  await mode("two", "session", "off");
+  assert.equal((await mode("one", "status")).enabled, true);
 });

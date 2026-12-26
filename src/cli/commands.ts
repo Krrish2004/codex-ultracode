@@ -47,7 +47,7 @@ import { AgentControls, openControl, type RunControl } from "./control.js";
 import { FileWorkflowJournal } from "../journal.js";
 import { protectReplayWrites, replayJournal } from "./replay.js";
 import { observeCall, type AgentCall } from "./snapshot.js";
-import { builtInAskPath, isUltracodeAgentLimit, projectRoot, recordFinish } from "./ultracode.js";
+import { builtInAskPath, isUltracodeAgentLimit, projectRoot, recordFinish, workflowSession } from "./ultracode.js";
 import { parseTokenBudget, extractTokenBudget } from "../budget.js";
 import type { Board } from "../board.js";
 import { notifyFinished, takeNotifyFlag } from "./detach.js";
@@ -391,6 +391,7 @@ async function executeRun(
     const startedAt = Date.now();
     const baseRecord: RunRecord = {
       runId,
+      workflowSession: workflowSession(),
       cwd,
       fakeAgent: Boolean(process.env.CODEX_WORKFLOW_FAKE_AGENT),
       ...(options.implementation && { implementation: true }),
@@ -479,7 +480,7 @@ async function executeRun(
       // A footer update must never change the recorded outcome of a finished run.
       await recordFinish(cwd, String(event.name ?? baseRecord.name), state, startedAt,
         calls.filter(call => call.state !== "started").length, calls.length,
-        usage.input + usage.output).catch(() => {});
+        usage.input + usage.output, runId).catch(() => {});
       if (notify) await notifyFinished(baseRecord.name, runId, String(event.status));
     };
 

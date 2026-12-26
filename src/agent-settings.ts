@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { atomicWriteFile } from "./atomic-file.js";
-import { projectRoot } from "./cli/ultracode.js";
+import { projectRoot, sessionPath } from "./cli/ultracode.js";
 import { WorkflowInputError } from "./errors.js";
 import { workflowDataDir } from "./paths.js";
 import type { WorkflowAgentOptions } from "./types.js";
@@ -108,7 +108,7 @@ export function hasLaunchSession(cwd: string): boolean {
 }
 
 function sessionFile(cwd: string): string | undefined {
-  return hasLaunchSession(cwd) ? path.join(process.env.CODEX_ULTRA_RUNTIME!, "session-agent-settings.json") : undefined;
+  return hasLaunchSession(cwd) ? sessionPath(process.env.CODEX_ULTRA_RUNTIME!, "session-agent-settings") : undefined;
 }
 
 async function readFileSettings(file: string): Promise<AgentSettings | undefined> {

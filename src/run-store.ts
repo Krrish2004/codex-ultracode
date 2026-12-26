@@ -61,6 +61,8 @@ export function rememberAgentResult(call: AgentCall, result: unknown): void {
 
 export interface RunRecord {
   runId: string;
+  /** Owning Codex chat, independent of individual agent backend sessions. */
+  workflowSession?: string | undefined;
   name: string;
   description?: string;
   status: RunRecordStatus;

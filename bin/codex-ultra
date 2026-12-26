@@ -49,6 +49,7 @@ if [[ ! -d "$project" ]]; then
 fi
 export CODEX_ULTRA_PROJECT
 CODEX_ULTRA_PROJECT=$(CDPATH= cd -- "$project" && pwd -P)
+unset CODEX_THREAD_ID # A new client will supply its own chat ID.
 export CODEX_ULTRA_SESSION=1
 if compact=$(codex-workflow agents compact --cwd "$CODEX_ULTRA_PROJECT") && [[ $compact =~ ^[1-9][0-9]*$ ]]; then
   set -- -c "model_auto_compact_token_limit=$compact" "$@"
@@ -91,7 +92,7 @@ export CODEX_ULTRA_RUNTIME=$runtime
 socket=$runtime/socket
 cleanup() {
   if [[ -S $socket ]]; then tmux -S "$socket" kill-server 2>/dev/null || :; fi
-  for file in "$runtime"/{dock,exit,tmux.conf,socket,mode.json,project,session-agent-settings.json,ignore-keyword,keyword-off}; do
+  for file in "$runtime"/mode-*.json "$runtime"/session-agent-settings-*.json "$runtime"/{dock,active-thread,exit,tmux.conf,socket,mode.json,project,session-agent-settings.json,ignore-keyword,keyword-off}; do
     if [[ -e $file ]]; then unlink "$file" 2>/dev/null || :; fi
   done
   rmdir "$runtime" 2>/dev/null || :
@@ -114,14 +115,31 @@ set -euo pipefail
 tmux() { command tmux -S "$CODEX_ULTRA_RUNTIME/socket" "$@"; }
 
 window=$1
+thread=${2:-}
+if [[ -z $thread && -r $CODEX_ULTRA_RUNTIME/active-thread ]]; then
+  read -r thread < "$CODEX_ULTRA_RUNTIME/active-thread"
+fi
+view=${3:-list}
+options=()
+if [[ -n $thread ]]; then
+  [[ $thread =~ ^[a-fA-F0-9-]+$ ]] || exit 2
+  options+=(-e "CODEX_THREAD_ID=$thread")
+fi
+args=(tui --fullscreen)
+if [[ $view == lane ]]; then args+=(--lane); fi
 main=$(tmux show-options -wqv -t "$window" @ultracode-main)
 dock=$(tmux show-options -wqv -t "$window" @ultracode-dock)
 panes=$'\n'$(tmux list-panes -t "$window" -F '#{pane_id}')$'\n'
 # Pane IDs are stable, but the dock can exit by itself or move to another window.
 [[ -n $main && $panes == *$'\n'"$main"$'\n'* ]] || exit 0
 if [[ -n $dock && $panes == *$'\n'"$dock"$'\n'* ]]; then
-  tmux select-pane -Z -t "$dock"
-  exit 0
+  owner=$(tmux show-options -pqv -t "$dock" @workflow-owner)
+  if [[ $owner == "$thread" && $view != lane ]]; then
+    tmux select-pane -Z -t "$dock"
+    exit 0
+  fi
+  # Only replace the viewer. The underlying workflow keeps running.
+  tmux kill-pane -t "$dock"
 fi
 
 height=$(tmux display-message -pt "$main" '#{window_height}')
@@ -131,7 +149,8 @@ if ((height < 3)); then
 fi
 dock_height=$((height > 24 ? 12 : height / 2))
 dock=$(tmux split-window -vf -t "$main" -l "$dock_height" -c "$CODEX_ULTRA_PROJECT" \
-  -PF '#{pane_id}' -- codex-workflow tui --fullscreen)
+  -PF '#{pane_id}' "${options[@]}" -- codex-workflow "${args[@]}")
+tmux set-option -pq -t "$dock" @workflow-owner "$thread"
 tmux set-option -wq -t "$window" @ultracode-dock "$dock"
 if ((height < 12)); then tmux resize-pane -Z -t "$dock"; fi
 DOCK
@@ -184,7 +203,12 @@ if [[ -x $native && $(command -v codex) == "$HOME/.local/bin/codex" ]] &&
     [[ $(codex --version) == "$("$native" --version)" ]]; then
   client=$native
   # The native composer must dispatch /effort to the current model picker.
+  # Native dispatch knows which thread owns the prompt, including after /new.
+  echo "set -g @workflows-token 0" >> "$runtime/tmux.conf"
   echo "set -g @effort-token 0" >> "$runtime/tmux.conf"
+elif [[ -f "$config/config.toml" ]] && grep -Eq '^\[mcp_servers\.codex-workflow\]' "$config/config.toml"; then
+  # Stock Codex cannot pass its thread to the dock. Its footer can identify the displayed chat.
+  set -- -c "mcp_servers.codex-workflow.env.CODEX_ULTRA_DOCK=\"$runtime\"" "$@"
 fi
 printf -v command_line '%q ' "$client" "$@"
 status=0

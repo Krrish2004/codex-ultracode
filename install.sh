@@ -227,12 +227,12 @@ install_main() {
   install -m755 "$stage/codex-exec-server-x86_64-unknown-linux-musl" "$vendor/bin/codex-exec-server"
   if dpkg --compare-versions "$(getconf GNU_LIBC_VERSION | cut -d' ' -f2)" ge 2.39; then
     echo "Installing native workflow cards..."
-    if [[ -n $source_dir && -f $source_dir/ultracode-native-linux-x64-v2.tar.gz ]]; then
-      cp "$source_dir/ultracode-native-linux-x64-v2.tar.gz" "$stage/native.tgz"
+    if [[ -n $source_dir && -f $source_dir/ultracode-native-linux-x64-v3.tar.gz ]]; then
+      cp "$source_dir/ultracode-native-linux-x64-v3.tar.gz" "$stage/native.tgz"
     else
-      fetch "https://github.com/$repo/releases/download/native-0.180.0/ultracode-native-linux-x64-v2.tar.gz" "$stage/native.tgz"
+      fetch "https://github.com/$repo/releases/download/native-0.180.0/ultracode-native-linux-x64-v3.tar.gz" "$stage/native.tgz"
     fi
-    echo "e6622534d25ff7daf206e9c5ce2ef708ab4076ec69c35c733554374dbc7b1346  $stage/native.tgz" | sha256sum -c -
+    echo "735ddb9225eafe2ca6715d6742687fdbb1ce60c0bfbf065bfe89329f339b20a7  $stage/native.tgz" | sha256sum -c -
     tar xzf "$stage/native.tgz" native/bin/codex
     ln -s "../../$vendor/bin/codex-code-mode-host" native/bin/
     ln -s "../../$vendor/bin/codex-exec-server" native/bin/

@@ -48,10 +48,18 @@ async function readMode(file: string, root: string) {
   }
 }
 
+// A single launcher may display several chats over its lifetime (/new and /resume).
+export function sessionPath(runtime: string, name: string): string {
+  const thread = process.env.CODEX_THREAD_ID;
+  const suffix = thread ? "-" + createHash("sha256").update(thread).digest("hex") : "";
+  return path.join(runtime, name + suffix + ".json");
+}
+
 export class ProjectMode {
   readonly root: string;
   private readonly file: string;
   private readonly session: string | undefined;
+  private readonly launchMode: string | undefined;
 
   constructor(dataDir: string, cwd: string) {
     this.root = projectRoot(cwd);
@@ -60,7 +68,8 @@ export class ProjectMode {
     const runtime = process.env.CODEX_ULTRA_RUNTIME;
     if (runtime && existsSync(path.join(runtime, "project")) &&
         projectRoot(readFileSync(path.join(runtime, "project"), "utf8")) === this.root) {
-      this.session = path.join(runtime, "mode.json");
+      this.launchMode = path.join(runtime, "mode.json");
+      this.session = sessionPath(runtime, "mode");
     }
   }
 
@@ -78,9 +87,11 @@ export class ProjectMode {
   }
 
   async settings() {
-    const [saved, local] = await Promise.all([
+    const [saved, override, launch] = await Promise.all([
       this.defaults(), this.session ? readMode(this.session, this.root) : undefined,
+      this.launchMode && this.session !== this.launchMode ? readMode(this.launchMode, this.root) : undefined,
     ]);
+    const local = override ?? launch;
     const session = typeof local?.enabled === "boolean";
     return { ...saved, enabled: session ? Boolean(local.enabled) : saved.enabled, session };
   }
@@ -136,47 +147,65 @@ function statusWorkflowName(name: unknown): string {
   return chars.length > 18 ? chars.slice(0, 17).join("") + "…" : text || "Workflow";
 }
 
-function recentPath(project: string): string {
-  return path.join(workflowDataDir(), "status", createHash("sha256").update(project).digest("hex") + ".json");
+// A resumed chat keeps its ID. Older clients without thread metadata still get
+// an isolated lane per launcher, never another terminal's project-wide meter.
+export function workflowSession(threadId = process.env.CODEX_THREAD_ID): string | undefined {
+  const runtime = process.env.CODEX_ULTRA_RUNTIME;
+  if (threadId) return "thread:" + threadId;
+  return runtime ? "launcher:" + path.basename(runtime) : undefined;
+}
+
+function recentPath(project: string, session: string | undefined): string {
+  const scope = session ? JSON.stringify([project, session]) : project;
+  return path.join(workflowDataDir(), "status", createHash("sha256").update(scope).digest("hex") + ".json");
 }
 
 export async function recordFinish(cwd: string, name: string, state: string, startedAt: number,
-  finished: number, agents: number, tokens: number): Promise<void> {
+  finished: number, agents: number, tokens: number, runId?: string): Promise<void> {
   const at = Date.now();
-  await atomicWriteFile(recentPath(projectRoot(cwd)), JSON.stringify({
+  await atomicWriteFile(recentPath(projectRoot(cwd), workflowSession()), JSON.stringify({
+    runId,
     name: statusWorkflowName(name), state, at, seconds: Math.floor((at - startedAt) / 1000), finished, agents, tokens,
   }));
 }
 
-async function recentProgress(project: string): Promise<string> {
+interface Lane {
+  text: string;
+  runId?: string;
+}
+
+async function recentProgress(project: string, session: string | undefined): Promise<Lane> {
   try {
-    const item = JSON.parse(await readFile(recentPath(project), "utf8"));
+    const item = JSON.parse(await readFile(recentPath(project, session), "utf8"));
     const { state, at, seconds, finished, agents, tokens } = item;
     if (!["completed", "partial", "failed", "cancelled"].includes(state) ||
         ![at, seconds, finished, agents, tokens].every(n => Number.isSafeInteger(n) && n >= 0) ||
-        finished > agents || Date.now() - at > 60_000 || at > Date.now()) return "";
+        finished > agents || Date.now() - at > 60_000 || at > Date.now()) return { text: "" };
     const bars = agents ? Math.floor(8 * finished / agents) : 0;
     const meter = agents ? " " + "▰".repeat(bars) + "▱".repeat(8 - bars) + " " + finished + "/" + agents : "";
-    return " · " + statusWorkflowName(item.name) + meter + " · " + seconds + "s" +
-      (tokens ? " · " + compactTokens.format(tokens).toLowerCase() + " tokens" : "") + " · " + state;
+    return {
+      runId: typeof item.runId === "string" ? item.runId : undefined,
+      text: " · " + statusWorkflowName(item.name) + meter + " · " + seconds + "s" +
+        (tokens ? " · " + compactTokens.format(tokens).toLowerCase() + " tokens" : "") + " · " + state,
+    };
   } catch {
-    return "";
+    return { text: "" };
   }
 }
 
 // Inspect only locked runs. Read live counters through the control socket instead of replaying events.
-export async function projectProgress(project: string): Promise<string> {
+export async function workflowLane(project: string, session = workflowSession()): Promise<Lane> {
   const home = workflowDataDir();
   const dir = runsDir(home);
   const locks = (await readdir(dir).catch(() => [])).filter((name) => name.endsWith(".lock"));
-  if (!locks.length) return recentProgress(project);
+  if (!locks.length) return recentProgress(project, session);
   const { readRunOverview } = await import("./control.js");
   const runs = await Promise.all(
     locks.map(async (file) => {
       const id = file.slice(0, -5);
       try {
         const record: RunRecord = JSON.parse(await readFile(path.join(dir, id + ".json"), "utf8"));
-        if (record.status === "running" && record.cwd && projectRoot(record.cwd) === project) {
+        if (record.workflowSession === session && record.status === "running" && record.cwd && projectRoot(record.cwd) === project) {
           return { record, ...await readRunOverview(home, id) };
         }
       } catch {
@@ -187,7 +216,7 @@ export async function projectProgress(project: string): Promise<string> {
   );
   const active = runs.filter(run => run !== undefined).sort((a, b) => b.record.startedAt - a.record.startedAt);
   const latest = active[0];
-  if (!latest) return recentProgress(project);
+  if (!latest) return recentProgress(project, session);
   const counts = { running: 0, paused: 0, cancelling: 0 };
   for (const { state } of active) counts[state]++;
   const states = Object.entries(counts).filter(([, count]) => count).map(([state, count]) => `${count} ${state}`);
@@ -202,7 +231,7 @@ export async function projectProgress(project: string): Promise<string> {
     parts.push(seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, "0")}s`);
   }
   if (metrics?.tokens) parts.push(`${compactTokens.format(metrics.tokens).toLowerCase()} tok`);
-  return " · " + parts.join(" · ");
+  return { runId: latest.record.runId, text: " · " + parts.join(" · ") };
 }
 
 export async function modeCommand(
@@ -227,7 +256,7 @@ export async function modeCommand(
   const { enabled, size, keyword, session } = settings;
   const label = enabled ? "ON" : "OFF";
   if (flags.json) console.log(JSON.stringify({ ...settings, ...(mode.keywordIgnored() && { ignoreKeyword:true }), project: mode.root }));
-  else if (flags.short) console.log(label + (flags.progress ? (session ? " · session" : "") + " · " + size + await projectProgress(mode.root) : ""));
+  else if (flags.short) console.log(label + (flags.progress ? (session ? " · session" : "") + " · " + size + (await workflowLane(mode.root)).text : ""));
   else
     console.log(
       "Ultracode " +

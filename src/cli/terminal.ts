@@ -16,7 +16,7 @@ import { changeModelEditor, modelEditor } from "./model-editor.js";
 import { controlAgent, controlRun, type ControlState } from "./control.js";
 import { ActivityReader } from "./activity.js";
 import { SnapshotReader } from "./snapshot.js";
-import { hasUltracodeKeyword, PLAN_SIZES, ProjectMode, projectRoot } from "./ultracode.js";
+import { hasUltracodeKeyword, PLAN_SIZES, ProjectMode, projectRoot, workflowSession } from "./ultracode.js";
 import {
   activate,
   backToParent,
@@ -152,7 +152,8 @@ export async function terminal(cwd: string, target?: string, args?: string[], fu
     return 2;
   }
   const dataDir = workflowDataDir();
-  const reader = new SnapshotReader(dataDir);
+  const session = workflowSession();
+  const reader = new SnapshotReader(dataDir, session);
   const activity = new ActivityReader();
   const mode = new ProjectMode(dataDir, cwd);
   const view = newView();
@@ -181,11 +182,11 @@ export async function terminal(cwd: string, target?: string, args?: string[], fu
     }
     return projects.get(dir) === mode.root;
   }
-  // The standalone viewer can browse all projects. The F6 dock stays scoped to its launcher.
+  // The standalone viewer can browse all projects. The dock stays scoped to its chat and project.
   async function history() {
     const all = await reader.list();
-    return process.env.CODEX_ULTRA_SESSION === "1"
-      ? all.filter((r) => inProject(r.cwd) || r.runId === target)
+    return session || process.env.CODEX_ULTRA_SESSION === "1"
+      ? all.filter((r) => inProject(r.cwd))
       : all;
   }
   updateHistory(view, await history());

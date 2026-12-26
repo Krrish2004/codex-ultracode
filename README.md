@@ -48,10 +48,13 @@ The built-in investigation runs read-only. Independent steps can start as soon a
 | --- | --- |
 | `ultracode` in a prompt | Request parallel work for this turn. **Alt+W** ignores the keyword. |
 | `/effort` | Adjust the main model’s reasoning level on the native client. **Tab** toggles Ultracode independently. **s** applies to this session. **Enter** saves the selection. |
-| `/workflows` | Open the live panel under the conversation. Click a phase or agent, or use the arrows and **Enter**. **Esc** goes back. |
+| **↓** then **Enter** | With an empty prompt, select the workflow below it and open that run. **↑** or **Esc** returns to the prompt. Requires the native client. |
+| `/workflows` | Open this chat’s panel under the conversation. Click a phase or agent, or use the arrows and **Enter**. **Esc** goes back. |
 | `/config` | Set the keyword trigger and workflow size. Use `/Config` for native Codex preferences. |
 | **m** in the panel | Set model and effort for all workflow agents, a phase, a label or one call. |
 | **p** · **f** · **s** | Pause or continue dispatch, filter agents, or save a completed workflow. |
+
+Workflow progress belongs to the Codex thread. Two chats in the same directory show separate runs, including recently completed or cancelled runs. Resume a thread to see its history. For older runs without a thread ID, use `codex-workflow tui` from a standalone shell.
 
 ## Inside a run
 

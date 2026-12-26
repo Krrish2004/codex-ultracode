@@ -214,7 +214,7 @@ export class SnapshotReader {
   private live: LiveProgress | undefined;
   private last: Snapshot | undefined;
 
-  constructor(private readonly dataDir: string) {
+  constructor(private readonly dataDir: string, private readonly session?: string) {
     this.store = new FileRunStore(runsDir(dataDir));
   }
 
@@ -231,7 +231,7 @@ export class SnapshotReader {
       const id = file.name.slice(0, -5);
       if (!validId(id)) continue;
       const record = await this.store.get(id);
-      if (validRecord(record, id)) records.push(record);
+      if (validRecord(record, id) && (!this.session || record.workflowSession === this.session)) records.push(record);
     }
     this.directoryStamp = info.mtimeNs;
     this.records = records.sort((a, b) => b.startedAt - a.startedAt);
