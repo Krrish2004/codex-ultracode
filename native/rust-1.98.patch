@@ -1,0 +1,26 @@
+diff --git a/codex-rs/core/src/context/world_state/top_level_tools.rs b/codex-rs/core/src/context/world_state/top_level_tools.rs
+index bcd9ff1..e7481a8 100644
+--- a/codex-rs/core/src/context/world_state/top_level_tools.rs
++++ b/codex-rs/core/src/context/world_state/top_level_tools.rs
+@@ -625,7 +625,7 @@ impl TopLevelToolsState {
+ pub(crate) struct IncrementalToolsUpdate<'a>(pub(crate) Cow<'a, str>);
+ 
+ impl IncrementalToolsUpdate<'_> {
+-    pub(crate) const KIND: &str = "tools.incremental_update";
++    pub(crate) const KIND: &'static str = "tools.incremental_update";
+ }
+ 
+ impl ContextualUserFragment for IncrementalToolsUpdate<'_> {
+diff --git a/codex-rs/feedback/src/lib.rs b/codex-rs/feedback/src/lib.rs
+index e923d10..ad1d346 100644
+--- a/codex-rs/feedback/src/lib.rs
++++ b/codex-rs/feedback/src/lib.rs
+@@ -386,7 +386,7 @@ impl RingBuffer {
+             return;
+         }
+ 
+-        self.buf.retain_back(self.max - data.len());
++        self.buf.drain(..self.buf.len().saturating_sub(self.max - data.len()));
+         self.buf.extend(data.iter().copied());
+     }
+ 

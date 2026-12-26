@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { resolveAgentSettings } from "./agent-settings.js";
 import { atomicWriteFile } from "./atomic-file.js";
 import { ContextPacks, type InOrder } from "./context-pack.js";
 import { WorkflowAbortError, WorkflowAgentCapError, WorkflowBudgetExceededError, WorkflowInputError } from "./errors.js";
@@ -297,37 +298,38 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
     const index = ++state.nextAgentIndex;
     const userLabel = agentOptions.label?.trim();
     const label = userLabel || defaultAgentLabel(assignedPhase, index);
-    const callOptions = withAgentIdentity(agentOptions, label, assignedPhase);
+    const authored = withAgentIdentity(agentOptions, label, assignedPhase);
+    const choice = resolveAgentSettings(options.agentSettings, index, authored);
     // The cache key excludes an AUTO-generated label: that label embeds `nextAgentIndex`, a run-global
     // arrival-order counter that interleaves nondeterministically when a nested workflow() runs
     // concurrently, so the same logical agent would hash differently across runs and miss the resume
     // cache. A user-set label is part of the caller's identity and stays in the key. The display/journal
     // label keeps its index.
-    const cacheKeyOptions = userLabel ? callOptions : omitKey(callOptions, "label");
+    // An operator override and an unmatched workflow hint may name the same model but run differently.
+    const cacheKeyOptions = {
+      ...(userLabel ? authored : omitKey(authored, "label")),
+      ...((choice.model || choice.effort) && { agentSettings: choice }),
+    };
     const keyFor = (text: string) => workflowAgentCacheKey({
       prompt: text, options: cacheKeyOptions, ...(definition ? { definition: definition.hash } : {}),
     });
     let cacheKey = keyFor(taskPrompt);
-    let call: WorkflowAgentCall = {
-      prompt: taskPrompt,
-      options: callOptions,
-      index,
-      runId,
-      cacheKey,
-      ...(assignedPhase !== undefined ? { phase: assignedPhase } : {}),
-      ...(sharedContext !== undefined ? { sharedContext } : {}),
-      ...(definition ? { definition } : {}),
-    };
 
     return limiter(async () => {
       throwIfAborted();
       if (options.waitUntilRunning) await options.waitUntilRunning(runSignal);
       throwIfAborted();
-      let liveDetail = { index, key: cacheKey, prompt: taskPrompt, options: callOptions };
-      options.onProgress?.(agentProgress(label, assignedPhase, "started", liveDetail));
-
+      const cached = await options.journal?.get(runId, cacheKey, index);
       throwIfAborted();
-      const cached = await options.journal?.get(call.runId, cacheKey, index);
+      const callOptions = cached
+        ? withAgentIdentity(cached.options, label, assignedPhase)
+        : options.runner.resolveOptions?.(authored, choice) ?? { ...authored, ...choice };
+      const routing = {
+        ...(callOptions.model && { model: callOptions.model }),
+        ...(callOptions.effort && { effort: callOptions.effort }),
+      };
+      let liveDetail = { index, key: cacheKey, prompt: taskPrompt, options: callOptions, ...routing };
+      options.onProgress?.(agentProgress(label, assignedPhase, "started", liveDetail));
       throwIfAborted();
       if (cached) {
         const result = cloneJournalResult(cached);
@@ -338,6 +340,8 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
             result,
             index,
             key: cacheKey,
+            ...routing,
+            options: callOptions,
             ...(cached.backend ? { backend: cached.backend } : {}),
             ...(cached.sessionId ? { sessionId: cached.sessionId } : {}),
           }),
@@ -345,6 +349,17 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
         return result;
       }
 
+      let call: WorkflowAgentCall = {
+        prompt: taskPrompt,
+        options: callOptions,
+        index,
+        runId,
+        cacheKey,
+        ...(choice.model && { modelOverride: choice.model }),
+        ...(assignedPhase !== undefined ? { phase: assignedPhase } : {}),
+        ...(sharedContext !== undefined ? { sharedContext } : {}),
+        ...(definition ? { definition } : {}),
+      };
       if (revise) {
         const prompt = await revise();
         cacheKey = keyFor(prompt);
@@ -365,7 +380,7 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
         throwIfAborted();
         if (budgetExhausted()) {
           emitLog(`agent ${label} skipped: workflow token budget exhausted`);
-          options.onProgress?.(agentProgress(label, assignedPhase, "skipped", { index, key: cacheKey, result: null }));
+          options.onProgress?.(agentProgress(label, assignedPhase, "skipped", { index, key: cacheKey, result: null, ...routing }));
           return null;
         }
 
@@ -419,7 +434,7 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
             const runPlain = async () => {
               // Backends that cannot say when a response begins would only be slowed down by waiting.
               if (context && active.reportsResponding) {
-                warm = await warmUp.enter(active, `${context.hash}:${agentOptions.effort ?? ""}`, signal);
+                warm = await warmUp.enter(active, JSON.stringify([context.hash, callOptions.model, callOptions.effort]), signal);
               }
               return active.run(call, signal, onMeta);
             };
@@ -459,7 +474,7 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
         if (activeAttempt?.action) {
           state.spent += outputTokens ?? 0;
           if (activeAttempt.action === "stop") {
-            options.onProgress?.(agentProgress(label, assignedPhase, "skipped", { index, key: cacheKey, result: null }));
+            options.onProgress?.(agentProgress(label, assignedPhase, "skipped", { index, key: cacheKey, result: null, ...routing }));
             return null;
           }
           // Redispatch through the pause gate after cleanup without consuming an automatic retry.
@@ -500,6 +515,7 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
         try {
           options.onProgress?.(
             agentProgress(label, assignedPhase, "completed", {
+              ...routing,
               result,
               index,
               key: cacheKey,
@@ -524,7 +540,7 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
         attempts: maxAttempts,
         error: lastMessage,
       });
-      options.onProgress?.(agentProgress(label, assignedPhase, "failed", { error: lastMessage, index, key: cacheKey }));
+      options.onProgress?.(agentProgress(label, assignedPhase, "failed", { error: lastMessage, index, key: cacheKey, ...routing }));
       return null;
     });
   };
@@ -539,7 +555,7 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
     }
     const sessions = primed.get(runner) ?? new Map<string, Promise<string>>();
     primed.set(runner, sessions);
-    const key = JSON.stringify([(call.options.context as ContextRef).hash, call.options.effort ?? null, call.options.access ?? null]);
+    const key = JSON.stringify([(call.options.context as ContextRef).hash, call.options.model, call.options.effort, call.options.access]);
     let session = sessions.get(key);
     if (!session) {
       // Shared by several calls, so its cost belongs to the run and it outlives the call that asked first.
@@ -912,6 +928,7 @@ async function runBunChild(runnerPath: string, options: BunChildOptions): Promis
 
   return new Promise<unknown>((resolve, reject) => {
     let settled = false;
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
     let stdoutFragments: string[] = [];
     let stdoutLineLength = 0;
     let stderrBuffer = "";
@@ -951,6 +968,7 @@ async function runBunChild(runnerPath: string, options: BunChildOptions): Promis
     const settle = (error: unknown, value?: unknown) => {
       if (settled) return;
       settled = true;
+      clearTimeout(drainTimer);
       clearIdleTimer();
       options.signal?.removeEventListener("abort", abort);
       // Whenever we settle with an error while the child is still alive (malformed IPC, stdin write
@@ -980,7 +998,17 @@ async function runBunChild(runnerPath: string, options: BunChildOptions): Promis
       if (isClosedPipeError(error)) return;
       settle(error);
     });
-    child.on("exit", (code, signal) => {
+    // The child can exit while the terminal result is still queued in its stdout pipe.
+    child.once("exit", () => {
+      if (settled) return;
+      // Descendants can hold the pipes open after Bun has already exited.
+      drainTimer = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        settle(new WorkflowInputError(stderrBuffer.trim() || "Bun exited without closing its output streams"));
+      }, 5000);
+    });
+    child.on("close", (code, signal) => {
       if (settled) return;
       if (code === 0) {
         settle(new WorkflowInputError("Bun workflow exited without producing a result"));

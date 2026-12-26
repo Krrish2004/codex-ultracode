@@ -27,7 +27,7 @@ async function fixture(t: TestContext) {
 
 const start = {
   type: "agent", index: 1, key: "same", state: "started", phase: "Read",
-  label: "first", prompt: "read me", options: { model: "fast" },
+  label: "first", prompt: "read me", options: { model: "fast", effort: "high" },
 } as const;
 const success = { type: "agent", index: 1, key: "same", label: "first", state: "completed", result: "OK" } as const;
 
@@ -53,6 +53,7 @@ test("snapshot reader tails live records, handles partial UTF-8 and keeps distin
   assert.deepEqual(after?.agents.map(a => a.state), ["completed", "cached"]);
   assert.deepEqual(after?.agents.map(a => a.key), before?.agents.map(a => a.key));
   assert.equal(after?.agents[0]?.model, "fast");
+  assert.equal(after?.agents[0]?.effort, "high");
   assert.equal(after?.agents[0]?.prompt, "read me");
   assert.equal(after?.agents[0]?.phase, "Read");
   assert.equal(after?.agents[0]?.result, "OK");
@@ -85,7 +86,8 @@ test("records keep one compact manifest entry per call, including failed and int
   const { reader, store, journal } = await fixture(t);
   const calls = new Map<number, AgentCall>();
   for (const event of [
-    start, success, { ...start, index: 2 }, { ...success, index: 2, state: "cached" },
+    start, { ...success, model: "resolved", effort: "xhigh" },
+    { ...start, index: 2 }, { ...success, index: 2, state: "cached" },
     { ...start, index: 3 }, { ...success, state: "failed", index: 3, error: "timeout" },
     { ...start, index: 4 }, { type: "log", message: "end" },
   ] as const) observeCall(calls, event);
@@ -97,6 +99,9 @@ test("records keep one compact manifest entry per call, including failed and int
   await store.save({ ...record, status: "cancelled", agentCalls: [...calls.values()] });
   const snap = await reader.load(record.runId);
   assert.deepEqual(snap?.agents.map(a => a.state), ["completed", "cached", "failed", "skipped"]);
+  assert.deepEqual(snap?.agents.map(a => [a.model, a.effort]), [
+    ["resolved", "xhigh"], ["fast", "high"], ["fast", "high"], ["fast", "high"],
+  ]);
   assert.equal(new Set(snap?.agents.map(a => a.key)).size, 4);
   assert.equal(snap?.agents[1]?.result, "OK");
   assert.equal(snap?.agents[2]?.result, undefined);
@@ -157,13 +162,15 @@ test("older records use the journal and failures, then refresh on resume, even f
   await store.save({ ...record, status: "completed", phases: ["Read"], logs: ["old"], failures: [
     { key: "f", index: 1, label: "failure", phase: "Verify", error: "oops", attempts: 1 },
   ] });
-  const entry = { runId: record.runId, key: "same", options: { label: "old" }, createdAt: 1100, prompt: "p", result: "v1" };
+  const entry = { runId: record.runId, key: "same", options: { label: "old", effort: "medium" },
+    createdAt: 1100, prompt: "p", result: "v1" };
   await journal.put(entry);
   const history = await reader.load(record.runId);
   assert.deepEqual(history?.phases, ["Read", "Verify", "Other"]);
   assert.deepEqual(history?.logs, ["old"]);
   assert.deepEqual(history?.agents.map(a => a.state), ["failed", "completed"]);
   assert.equal(history?.agents[1]?.result, "v1");
+  assert.equal(history?.agents[1]?.effort, "medium");
   await store.save({ ...record, startedAt: 2000 });
   await writeFile(log, line({ ...start, key: "new" }));
   assert.deepEqual((await reader.load(record.runId))?.agents.map(a => a.key), ["new"]);
@@ -199,4 +206,12 @@ test("unsafe identifiers, malformed records, symlinks and foreign journal entrie
   await writeFile(path.join(journal, "bad.json"), JSON.stringify({ ...data, runId: "foreign" }));
   await writeFile(path.join(journal, "truncated.json"), "{");
   assert.deepEqual((await reader.load(record.runId))?.agents, []);
+});
+
+test("agent duration uses the first start across session updates", () => {
+  const calls = new Map<number, AgentCall>();
+  observeCall(calls, { ...start, observedAt: 1000 });
+  observeCall(calls, { ...start, observedAt: 1800, sessionId: "session" });
+  observeCall(calls, { ...success, observedAt: 4000 });
+  assert.equal(calls.get(1)?.durationMs, 3000);
 });

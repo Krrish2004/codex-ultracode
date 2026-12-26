@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,9 +9,13 @@ import width from "string-width";
 import { ProjectMode } from "../src/cli/ultracode.js";
 import {
   activate,
+  backToParent,
   beginSave,
+  cycleFilter,
   cycleMaxAgents,
+  editQuestion,
   frame,
+  inAgentList,
   move,
   moveAgent,
   movePhase,
@@ -32,6 +36,9 @@ test("mode is off by default, persists across runs and follows the working tree"
   const home = path.join(root, "data");
   const repo = path.join(root, "project");
   await mkdir(path.join(repo, ".git"), { recursive: true });
+  await mkdir(path.join(root, ".git"));
+  assert.equal(new ProjectMode(home, repo).root, repo);
+  await writeFile(path.join(repo, ".git", "HEAD"), "ref: refs/heads/main\n");
   await mkdir(path.join(repo, "sub"));
   const mode = new ProjectMode(home, repo);
   assert.equal(await mode.read(), false);
@@ -438,10 +445,15 @@ test("save captures CLI output, lets users correct errors and keeps typed names 
   assert.deepEqual(calls[0], [process.execPath, cli, "save", "--cwd", "/project", "--", "wf_test", "--user"]);
   assert.equal(view.message, "Invalid name");
   assert.equal(view.save?.name, "--user");
+  await press("\t", "tab");
+  assert.match(frame(view, 80, 16, false), /~\/\.claude\/workflows\/--user\.js/);
+  await press("\t", "tab");
+  assert.equal(view.save?.scope, "project");
+  await press("\t", "tab");
   for (let i = 0; i < 6; i++) await press("\x7f", "backspace");
   for (const key of "quick") await press(key);
   await press("\r", "return");
-  assert.equal(calls[1]?.at(-1), "quick");
+  assert.deepEqual(calls[1], [process.execPath, cli, "save", "--cwd", "/project", "--user", "--", "wf_test", "quick"]);
   assert.equal(view.save, undefined);
   assert.equal(view.message, "Saved workflow quick");
   beginSave(view, "/project");
@@ -495,6 +507,58 @@ test("tree selects phases and agent details, filters by status and opens output"
   assert.match(frame(view, 101, 24, false), /a final answer/);
 });
 
+test("wide navigation tracks phases, agents within a phase, and agent details", () => {
+  const view = newView();
+  view.page = "tree";
+  view.panes = true;
+  updateSnapshot(view, {
+    ...live,
+    agents: [...live.agents, { ...live.agents[0]!, index: 3, phase: "Verify" }],
+  }, "running");
+  assert.match(frame(view, 80, 24, false), /↑↓ Phases/);
+  move(view, 1);
+  assert.equal(rows(view)[view.cursor]?.label, "Verify");
+  move(view, -1);
+  activate(view);
+  assert.equal(view.page, "tree");
+  assert.equal(rows(view)[view.cursor]?.agent?.index, 1);
+  assert.match(frame(view, 80, 24, false), /↑↓ Agents/);
+  move(view, 1);
+  move(view, 1);
+  assert.equal(rows(view)[view.cursor]?.agent?.index, 2);
+  activate(view);
+  assert.equal(view.page, "agent");
+  assert.equal(backToParent(view), true);
+  assert.equal(view.page, "tree");
+  assert.equal(rows(view)[view.cursor]?.agent?.index, 2);
+
+  cycleFilter(view);
+  cycleFilter(view);
+  assert.equal(view.filter, "failed");
+  assert.equal(rows(view)[view.cursor]?.label, "Scan");
+  assert.equal(inAgentList(view), true);
+  view.panes = false;
+  requestControl(view, "x");
+  assert.equal(view.confirm, "");
+  assert.equal(backToParent(view), true);
+  assert.equal(inAgentList(view), false);
+  assert.equal(rows(view)[view.cursor]?.label, "Scan");
+  assert.equal(backToParent(view), false);
+});
+
+test("following selects the newest live agent when a filtered list was empty", () => {
+  const view = newView();
+  view.page = "tree";
+  view.panes = true;
+  updateSnapshot(view, { ...sample, record: live.record }, "running");
+  activate(view);
+  cycleFilter(view);
+  assert.equal(rows(view)[view.cursor]?.agent, undefined);
+  toggleFollow(view);
+  updateSnapshot(view, live, "running");
+  assert.equal(rows(view)[view.cursor]?.agent?.index, 2);
+});
+
 test("narrow and wide frames fit, with no terminal control sequences from user text", () => {
   const view = newView();
   view.snapshot = sample;
@@ -544,4 +608,15 @@ test("panel distinguishes a failed resume from the retained result and can recov
   view.page = "tree";
   view.control = "paused";
   assert.match(frame(view, 100, 26, false), /p Continue/);
+});
+
+test("editing joined emoji preserves graphemes", () => {
+  const view = newView();
+  view.input = "👩👧";
+  editQuestion(view, "left");
+  editQuestion(view, "insert", "\u200d");
+  editQuestion(view, "right");
+  assert.equal(view.caret, view.input.length);
+  editQuestion(view, "backspace");
+  assert.equal(view.input, "");
 });

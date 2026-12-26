@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { resolveBackendOptions } from "../providers/options.js";
+import type { AgentChoice } from "../agent-settings.js";
 import { WorkflowInputError } from "../errors.js";
-import type { WorkflowAgentCall, WorkflowAgentMeta, WorkflowAgentRunner } from "../types.js";
+import type { WorkflowAgentCall, WorkflowAgentMeta, WorkflowAgentOptions, WorkflowAgentRunner } from "../types.js";
 import { buildSubagentPrompt } from "./prompt.js";
 import { spawnAgentProcess, type SpawnAgentResult } from "./spawn-process.js";
 import { DEFAULT_AGENT_TIMEOUT_MS, startAgentTimeout } from "./turn-control.js";
@@ -42,6 +44,10 @@ interface GeminiJsonOutput {
  */
 export class GeminiCliAgentRunner implements WorkflowAgentRunner {
   constructor(private readonly options: GeminiCliAgentRunnerOptions = {}) {}
+
+  resolveOptions(options: WorkflowAgentOptions, choice: AgentChoice): WorkflowAgentOptions {
+    return resolveBackendOptions(options, "gemini", this.options.model, undefined, choice);
+  }
 
   async run(
     call: WorkflowAgentCall,

@@ -119,6 +119,7 @@ function controllerRunOptions(options: WorkflowControllerOptions): WorkflowContr
   if (options.tokenBudget !== undefined) runOptions.tokenBudget = options.tokenBudget;
   if (options.signal !== undefined) runOptions.signal = options.signal;
   if (options.waitUntilRunning !== undefined) runOptions.waitUntilRunning = options.waitUntilRunning;
+  if (options.agentSettings !== undefined) runOptions.agentSettings = options.agentSettings;
   if (options.agentControls !== undefined) runOptions.agentControls = options.agentControls;
   if (options.onProgress !== undefined) runOptions.onProgress = options.onProgress;
   if (options.onUsage !== undefined) runOptions.onUsage = options.onUsage;

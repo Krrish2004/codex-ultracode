@@ -96,6 +96,7 @@ test("Bun IPC decodes fragmented UTF-8 stderr before retaining the failure tail 
     queueMicrotask(() => {
       writeFragmented(child.stderr, TEXT + "\n");
       child.child.emit("exit", 1, null);
+      child.child.emit("close", 1, null);
     });
     return child.child;
   }) as unknown as typeof childProcess.spawn);
@@ -116,7 +117,9 @@ test("Bun IPC handles multiple complete and fragmented messages in one chunk", a
     queueMicrotask(() => {
       child.stdout.write(first.slice(0, 8));
       child.stdout.write(first.slice(8) + "unframed output\n" + result.slice(0, 12));
+      child.child.emit("exit", 0, null);
       child.stdout.write(result.slice(12));
+      child.child.emit("close", 0, null);
     });
     return child.child;
   }) as unknown as typeof childProcess.spawn);

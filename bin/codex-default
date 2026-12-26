@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Interactive entry point for the standalone Codex installation.
+set -eu
+stock="$HOME/.local/bin/codex-stock"
+launcher="$HOME/.local/bin/codex-ultra"
+if [[ ! -t 0 || ! -t 1 || -n ${CODEX_ULTRA_SESSION:-} || ! -x $launcher ]] ||
+   ! command -v tmux >/dev/null || ! command -v codex-workflow >/dev/null; then
+  exec "$stock" "$@"
+fi
+
+# Only interpret the command slot. Never inspect prompt text or option values as commands.
+value=false
+interactive=false
+for arg in "$@"; do
+  if [[ $value == true ]]; then value=false; continue; fi
+  case "$arg" in
+    -h|--help|-V|--version|--remote|--remote=*|--cloud|--worktree|--worktree=*) exec "$stock" "$@" ;;
+    -c|--config|-C|--cd|-p|--profile|-i|--image|-s|--sandbox|-a|--ask-for-approval|-m|--model|--enable|--disable|--env|--local-provider|--add-dir|--effort) value=true ;;
+    --) break ;;
+    resume|fork) interactive=true ;;
+    -*) continue ;;
+    agents|exec|e|review|login|logout|mcp|plugin|app-server|remote-control|completion|update|doctor|sandbox|debug|queue|archive|delete|migrate-rollouts|migrate-nfs-db|unarchive|exec-server|features|help)
+      if [[ $interactive == false ]]; then exec "$stock" "$@"; fi ;;
+    *) interactive=true ;;
+  esac
+done
+export CODEX_ULTRA_DEFAULT=1
+exec "$launcher" "$@"

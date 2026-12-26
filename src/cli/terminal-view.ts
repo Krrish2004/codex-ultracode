@@ -1,7 +1,10 @@
+import { paneLayout, workflowPanes } from "./workflow-panes.js";
 import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import width from "string-width";
 import type { RunRecord } from "../run-store.js";
+import type { AgentSettings } from "../agent-settings.js";
+import { currentChoice, targetName, type ModelEditor } from "./model-editor.js";
 import { formatUsage } from "../usage.js";
 import type { AgentAction, ControlState } from "./control.js";
 import type { AgentRow, Snapshot } from "./snapshot.js";
@@ -21,6 +24,7 @@ interface SaveEditor {
   runId: string;
   cwd: string;
   name: string;
+  scope: "project" | "user";
 }
 interface RunNotice {
   runId: string;
@@ -53,7 +57,14 @@ export interface View {
   message: string;
   confirm: "" | "cancel" | "resume" | "launch" | AgentConfirmation;
   save?: SaveEditor;
+  models?: ModelEditor;
+  agentSettings?: AgentSettings;
   input: string;
+  caret?: number;
+  expanded?: boolean;
+  agentList?: boolean;
+  panes?: boolean;
+  ignoreKeyword?: boolean;
 }
 
 export function newView(): View {
@@ -86,12 +97,12 @@ export function cycleMaxAgents(view: View) {
 }
 
 export function parallelQuestion(view: View): boolean {
-  return view.ultra || (view.keyword && hasUltracodeKeyword(view.input));
+  return view.ultra || (view.keyword && !view.ignoreKeyword && hasUltracodeKeyword(view.input));
 }
 
 function saveTarget(view: View) {
   if (view.page === "history") return view.history[view.cursor];
-  if (view.page === "tree" || view.page === "result") return view.snapshot?.record;
+  if (view.page === "tree" || view.page === "result" || view.page === "agent") return view.snapshot?.record;
 }
 
 export function beginSave(view: View, cwd: string) {
@@ -102,7 +113,7 @@ export function beginSave(view: View, cwd: string) {
     return;
   }
   view.message = "";
-  view.save = { runId: record.runId, cwd: path.resolve(cwd), name: "" };
+  view.save = { runId: record.runId, cwd: path.resolve(cwd), name: "", scope: "project" };
 }
 
 export function clean(text: string): string {
@@ -110,7 +121,7 @@ export function clean(text: string): string {
 }
 
 const segments = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-function fit(value: string, size: number): string {
+export function fit(value: string, size: number): string {
   if (size <= 0) return "";
   const text = clean(value).replaceAll("\n", " ");
   if (width(text) <= size) return text;
@@ -130,7 +141,7 @@ export function textLines(value: string, size: number): string[] {
 
 // Prefer word boundaries in prose. Typed input and verbatim output must
 // preserve every space, including the one directly under the cursor.
-function wrap(value: string, size: number, words = true): string[] {
+export function wrap(value: string, size: number, words = true): string[] {
   const lines: string[] = [];
   for (const line of clean(value).split("\n")) {
     if (width(line) <= size) {
@@ -162,7 +173,7 @@ function wrap(value: string, size: number, words = true): string[] {
   return lines;
 }
 
-interface Row {
+export interface Row {
   label: string;
   agents: AgentRow[];
   agent?: AgentRow;
@@ -176,7 +187,7 @@ export function rows(view: View): Row[] {
   }
   const result: Row[] = [];
   for (const [label, group] of byPhase) {
-    if (!group.length && view.filter !== "all") continue;
+    if (!group.length && view.filter !== "all" && !view.panes && !view.agentList) continue;
     result.push({ label, agents: group });
     if (!view.collapsed.has(label)) {
       for (const agent of group) result.push({ label: agent.label, agents: group, agent });
@@ -215,7 +226,7 @@ export function requestControl(view: View, key: "x" | "r") {
     };
   } else if (agent && record.status === "running") {
     view.message = "Agent " + agent.index + " unavailable · Select a phase for run controls";
-  } else if (view.page === "tree") {
+  } else if (view.page === "tree" && !view.agentList && (!view.panes || !agent)) {
     const action = runAction(view, agent);
     if (key === "x" && action === "cancel") view.confirm = "cancel";
     if (key === "r" && action === "resume") {
@@ -291,10 +302,18 @@ export function updateSnapshot(view: View, snap: Snapshot, control?: ControlStat
     const same = list.findIndex((row) =>
       target ? row.agent?.index === target.index : !row.agent && row.label === focus?.label,
     );
-    view.cursor = same >= 0 ? same : Math.min(view.cursor, Math.max(0, list.length - 1));
+    const phase = same < 0 && view.panes && target
+      ? list.findIndex(row => !row.agent && row.label === target.phase)
+      : -1;
+    if (same >= 0) view.cursor = same;
+    else if (phase >= 0) view.cursor = phase + Number(!!list[phase]?.agents.length);
+    else view.cursor = Math.min(view.cursor, Math.max(0, list.length - 1));
     if (same < 0 && view.page === "agent") {
       view.page = "tree";
+      view.agentList = !!view.panes;
       view.scroll = 0;
+    } else if (view.panes && view.page === "tree" && view.agentList && !list[same]?.agent && list[same]?.agents.length) {
+      view.cursor = same + 1;
     }
   }
   const agent = list[view.cursor]?.agent;
@@ -321,6 +340,20 @@ export function updateSnapshot(view: View, snap: Snapshot, control?: ControlStat
 }
 
 export function move(view: View, delta: number) {
+  if (view.page === "tree" && (view.panes || view.agentList)) {
+    const list = rows(view);
+    const current = list[view.cursor];
+    const choices = inAgentList(view, current)
+      ? list.filter(row => row.agent && row.agents === current?.agents)
+      : list.filter(row => !row.agent);
+    const index = choices.findIndex(row => row === current);
+    const selected = choices[Math.max(0, Math.min(index + delta, choices.length - 1))];
+    if (selected) view.cursor = list.indexOf(selected);
+    view.following = false;
+    view.scroll = 0;
+    view.activity = [];
+    return;
+  }
   if (view.page === "tree" || view.page === "history") {
     view.following = false;
     view.activity = [];
@@ -332,12 +365,15 @@ export function move(view: View, delta: number) {
   }
 }
 
-function moveToRow(view: View, key: "[" | "]", agent: boolean): void {
+function moveToRow(view: View, key: "[" | "]", agent: boolean, samePhase = false): void {
   view.following = false;
   const list = rows(view);
+  const group = list[view.cursor]?.agents;
   const step = key === "[" ? -1 : 1;
   for (let i = view.cursor + step; i >= 0 && i < list.length; i += step) {
-    if (Boolean(list[i]?.agent) !== agent) continue;
+    const row = list[i]!;
+    if (samePhase && row.agents !== group) return;
+    if (Boolean(row.agent) !== agent) continue;
     view.cursor = i;
     view.scroll = 0;
     view.activity = [];
@@ -345,12 +381,58 @@ function moveToRow(view: View, key: "[" | "]", agent: boolean): void {
   }
 }
 
-export function moveAgent(view: View, key: "[" | "]"): void {
-  if (view.page === "agent") moveToRow(view, key, true);
+export function moveAgent(view: View, key: "[" | "]", samePhase = false): void {
+  if (view.page === "agent") moveToRow(view, key, true, samePhase);
 }
 
 export function movePhase(view: View, key: "[" | "]"): void {
-  if (view.page === "tree") moveToRow(view, key, false);
+  if (view.page === "tree") {
+    if (view.panes || view.agentList) {
+      backToParent(view);
+      move(view, key === "[" ? -1 : 1);
+    } else moveToRow(view, key, false);
+  }
+}
+
+export function inAgentList(view: View, row = rows(view)[view.cursor]): boolean {
+  return view.page === "tree" && (!!view.agentList || !!row?.agent);
+}
+
+export function backToParent(view: View): boolean {
+  if (!view.panes && !view.agentList) return false;
+  if (view.page === "agent") {
+    view.page = "tree";
+    view.agentList = true;
+  } else if (inAgentList(view)) {
+    const selected = rows(view)[view.cursor];
+    const label = selected?.agent?.phase ?? selected?.label;
+    view.filter = "all";
+    const phase = rows(view).findIndex(row => !row.agent && row.label === label);
+    if (phase >= 0) view.cursor = phase;
+    view.agentList = false;
+  } else return false;
+  view.following = false;
+  view.activity = [];
+  view.scroll = 0;
+  return true;
+}
+
+export function cycleFilter(view: View) {
+  const phase = rows(view)[view.cursor];
+  view.following = false;
+  view.activity = [];
+  view.filter = filters[(filters.indexOf(view.filter) + 1) % filters.length]!;
+  view.offset = 0;
+  view.collapsed.clear();
+  if (!view.panes && !view.agentList) {
+    view.cursor = 0;
+    return;
+  }
+  view.agentList = true;
+  const label = phase?.agent?.phase ?? phase?.label;
+  const list = rows(view);
+  const start = list.findIndex(row => !row.agent && row.label === label);
+  view.cursor = start < 0 ? 0 : start + Number(!!list[start]?.agents.length);
 }
 
 export function activate(view: View) {
@@ -359,6 +441,13 @@ export function activate(view: View) {
   if (!row) return;
   if (row.agent) {
     view.page = "agent";
+    view.scroll = 0;
+    view.activity = [];
+  } else if (view.panes || view.agentList) {
+    if (!row.agents.length && view.filter === "all") return;
+    view.collapsed.delete(row.label);
+    view.agentList = true;
+    if (row.agents.length) view.cursor++;
     view.scroll = 0;
     view.activity = [];
   } else if (view.collapsed.has(row.label)) view.collapsed.delete(row.label);
@@ -391,7 +480,7 @@ function line(left: Part | Part[] = "", right: Part | Part[] = [], selected = fa
 
 // Measure plain, sanitized terminal cells before applying any styles. Reserve the
 // right column first so long task names can never push state or progress offscreen.
-function paint(row: Line, size: number, color: boolean): string {
+function paint(row: Line, size: number, color: boolean, native = false): string {
   function render(parts: Part[], limit: number) {
     let text = "",
       used = 0;
@@ -401,7 +490,8 @@ function paint(row: Line, size: number, color: boolean): string {
       const value = fit(raw ? part : part.text, limit - used);
       if (color) {
         const tone = raw ? "normal" : part.tone;
-        text += "\x1b[" + (!raw && part.bold ? 1 : 22) + ";38;2;" + tint[tone] + "m";
+        if (native && tone === "normal") text += "\x1b[" + (!raw && part.bold ? 1 : 22) + ";39m";
+        else text += "\x1b[" + (!raw && part.bold ? 1 : 22) + ";38;2;" + tint[tone] + "m";
       }
       text += value;
       used += width(value);
@@ -412,17 +502,18 @@ function paint(row: Line, size: number, color: boolean): string {
   const left = render(row.left, size - right.used - (right.used ? 1 : 0));
   const text = left.text + " ".repeat(Math.max(0, size - left.used - right.used)) + right.text;
   if (!color) return text;
+  if (native) return text + "\x1b[0m";
   return "\x1b[48;2;" + (row.selected ? "37;35;32" : "24;23;21") + "m" + text + "\x1b[0m";
 }
 
-const stateLabel = (state: string) => (state === "started" ? "running" : state);
+export const stateLabel = (state: string) => (state === "started" ? "running" : state);
 function tone(state: string): Tone {
   if (state === "failed") return "error";
   if (["partial", "cancelled", "cancelling", "skipped", "paused"].includes(state)) return "warn";
   if (["completed", "cached"].includes(state)) return "success";
   return "accent";
 }
-function icon(state: string): string {
+export function icon(state: string): string {
   switch (state) {
     case "running":
     case "started":
@@ -449,7 +540,7 @@ function elapsed(record: RunRecord) {
   const secs = Math.max(0, Math.floor(((record.completedAt ?? Date.now()) - record.startedAt) / 1000));
   return secs >= 60 ? Math.floor(secs / 60) + "m " + String(secs % 60).padStart(2, "0") + "s" : secs + "s";
 }
-function valueText(value: unknown) {
+export function valueText(value: unknown) {
   const text = typeof value === "string" ? value : (JSON.stringify(value, null, 2) ?? "");
   return text.length > 64000 ? text.slice(0, 64000) + "\n… See the full output in codex-workflow show." : text;
 }
@@ -525,7 +616,7 @@ function history(view: View, size: number, height: number): Line[] {
   return out;
 }
 
-function progress(agents: AgentRow[]) {
+export function progress(agents: AgentRow[]) {
   const counts = { completed: 0, cached: 0, started: 0, failed: 0, skipped: 0 };
   for (const agent of agents) counts[agent.state]++;
   const total = agents.length;
@@ -538,7 +629,7 @@ function progress(agents: AgentRow[]) {
   return { total, done, state, summary };
 }
 
-function details(view: View, size: number, row?: Row): Line[] {
+function details(view: View, size: number, row?: Row, compact = false): Line[] {
   const snap = view.snapshot;
   if (!snap) return [];
   const { record, agents, logs } = snap;
@@ -566,6 +657,16 @@ function details(view: View, size: number, row?: Row): Line[] {
   if (view.page === "logs") {
     add("Event log", logs.join("\n") || "No messages yet.");
   } else if (view.page === "result") {
+    const report = record.result as { summary?: unknown; checks?: unknown } | null;
+    if (compact && record.fakeAgent && !record.lastResume && typeof report?.summary === "string" &&
+        Array.isArray(report.checks) && report.checks.every(check => typeof check === "string")) {
+      const stats = [runState(record), elapsed(record), agents.length + " agents"];
+      out.push(line(ink("● Workflow · " + record.name, "normal", true)));
+      out.push(line(ink("  └ " + stats.join(" · "), "muted")));
+      add("Summary", report.summary);
+      add("Checks", report.checks.map(check => "• " + check).join("\n"));
+      return out;
+    }
     add(
       record.lastResume ? "Previous result" : "Result",
       record.result ??
@@ -574,6 +675,13 @@ function details(view: View, size: number, row?: Row): Line[] {
     );
     if (record.usage && (record.usage.input || record.usage.output))
       add(record.status === "running" ? "Prior tokens" : "Run tokens", formatUsage(record.usage));
+    if (compact) {
+      if (record.status === "running") {
+        add("Progress", progress(agents).summary);
+        add("Latest log", logs.at(-1));
+      }
+      return out;
+    }
     add("Input", record.args);
     add("Run", record.runId);
     add("Working directory", record.cwd);
@@ -585,7 +693,7 @@ function details(view: View, size: number, row?: Row): Line[] {
       line(ink("Agent " + a.index, "accent", true), ink(icon(a.state) + " " + stateLabel(a.state), tone(a.state))),
     );
     out.push(...wrap(a.label, size).map((s) => line(ink(s, "normal", true))));
-    const info = [a.phase, a.backend, a.model].filter(Boolean).join("  ·  ");
+    const info = [a.phase, a.backend, a.model, a.effort].filter(Boolean).join("  ·  ");
     out.push(...wrap(info, size).map((s) => line(ink(s, "muted"))));
     if (a.usage) out.push(...wrap(formatUsage(a.usage), size).map((s) => line(ink(s, "muted"))));
     add("Error", a.error, "warn");
@@ -697,7 +805,10 @@ function help(size: number): Line[] {
   };
   out.push(line(ink("Navigation", "accent", true)));
   entry("↑ ↓  or j k", "Select or scroll");
-  entry("Enter / →", "Open a run, fold a phase or inspect an agent");
+  entry("↑ ↓", "In agent details, switch agents. Use j/k to scroll.");
+  entry("Enter", "Expand or collapse the agent prompt and activity");
+  entry("Alt+W", "Ignore or restore the keyword for this question");
+  entry("Enter / →", "Open a run, its phase’s agent list, or agent details");
   entry("[ / ]", "In the tree, jump to the previous / next phase");
   entry("a", "Follow the newest running agent. Move to stop following.");
   entry("[ / ]", "In details, show the previous / next agent visible in the tree");
@@ -705,21 +816,57 @@ function help(size: number): Line[] {
   entry("PgUp / PgDn", "Scroll one page");
   entry("Home / End", "First or last");
   entry("o / l", "Show output and inputs / logs");
-  entry("f", "Cycle status filter");
+  entry("f", "In the agent list, cycle the status filter");
   out.push(line(), line(ink("Controls", "accent", true)));
   entry("p", "Pause new agent calls or continue");
   entry("x / r", "On a running agent in the tree or details, stop / restart that agent after confirmation");
   entry("x", "On a phase, confirm cancellation of the entire run");
   entry("r", "Resume a finished run or select a phase to resume an interrupted run");
-  entry("s", "Save a completed run as a named project workflow");
+  entry("s", "Save a completed run");
+  entry("Tab", "In the save dialog, switch between project and user scope");
+  entry("m / F2", "Set Codex models and effort for new runs in this project. Use F2 while typing.");
   entry("F7 / u", "Toggle Ultracode for this project");
   entry("n", "Ask a read-only project question");
   entry("Tab", "In the question editor, switch between regular work and design decisions");
   entry("F8", "In Ultracode, cycle the call limit for a question (" + agentLimits.join(" / ") + ")");
   entry("F9", "Cycle the project plan size. The call limit still applies.");
   entry("d", "Start the offline demo");
+  entry("z", "Expand or shrink the standalone panel");
   entry("F6 / q", "Close the panel. Active runs continue.");
   return out;
+}
+
+export function editQuestion(view: View, key: string, text = "") {
+  const input = view.input;
+  const cursor = view.caret ?? input.length;
+  const units = segments.segment(input);
+  const before = units.containing(cursor - 1)?.index ?? 0;
+  const next = units.containing(cursor);
+  const after = next ? next.index + next.segment.length : input.length;
+  if (key === "left") view.caret = before;
+  else if (key === "right") view.caret = after;
+  else if (key === "home") view.caret = 0;
+  else if (key === "end") view.caret = input.length;
+  else {
+    const start = key === "backspace" ? before : cursor;
+    const end = key === "delete" ? after : cursor;
+    if (input.length + text.length - (end - start) > 4000) return;
+    view.input = input.slice(0, start) + text + input.slice(end);
+    const position = start + text.length;
+    const merged = segments.segment(view.input).containing(position - 1);
+    view.caret = merged ? merged.index + merged.segment.length : position;
+  }
+}
+
+function modelSummary(view: View): string {
+  const defaults = view.agentSettings?.all;
+  const count = Object.keys(view.agentSettings?.agents ?? {}).length;
+  if (defaults || count) {
+    const base = [defaults?.model, defaults?.effort].filter(Boolean).join(" ") || "Workflow defaults";
+    return base + (count ? " · " + count + (count === 1 ? " override" : " overrides") : "") + " · F2 Models";
+  }
+  if (view.design) return "Design & decisions  ·  Astra 6.3 xhigh";
+  return parallelQuestion(view) ? "Sol 6.2 high  ·  Astra 6.3 xhigh for decisions" : "Regular work  ·  Sol 6.2 high";
 }
 
 function compose(view: View, size: number, height: number): Line[] {
@@ -737,31 +884,27 @@ function compose(view: View, size: number, height: number): Line[] {
     );
   }
   const note = wrap(usage(view) + " using your Codex login.", size);
-  if (height >= 5)
-    out.push(
-      line(
-        ink(
-          view.design
-            ? "Design & decisions  ·  Astra 6.3 xhigh"
-            : ultra
-              ? "Sol 6.2 high  ·  Astra 6.3 xhigh for decisions"
-              : "Regular work  ·  Sol 6.2 high",
-          "accent",
-        ),
-      ),
-    );
+  if (height >= 5) out.push(line(ink(modelSummary(view), "accent")));
   if (height > note.length + out.length) out.push(...note.map((s) => line(ink(s, "muted"))));
   if (height > out.length + 2) out.push(line());
-  const input = textLines("› " + view.input + "▏", size);
-  return [...out, ...input.slice(out.length - height).map((s) => line(s, [], true))];
+  const caret = view.caret ?? view.input.length;
+  const prefix = "› " + view.input.slice(0, caret) + "▏";
+  const input = textLines(prefix + view.input.slice(caret), size);
+  const available = height - out.length;
+  const start = Math.max(0, textLines(prefix, size).length - available);
+  return [...out, ...input.slice(start, start + available).map(s => line(s, [], true))];
+}
+
+function saveScope(editor: SaveEditor) {
+  return editor.scope === "project" ? "Project scope" : "User scope";
 }
 
 function saveEditor(editor: SaveEditor, size: number, height: number): Line[] {
   const out: Line[] = [];
-  if (height >= 5) {
-    out.push(line(ink("Run  " + editor.runId, "muted")));
-    const folder = wrap(path.join(editor.cwd, ".claude", "workflows"), size);
-    out.push(...folder.slice(0, height - 4).map((s) => line(ink(s, "muted"))), line());
+  if (height >= 3) {
+    const folder = editor.scope === "user" ? "~/.claude/workflows/" : ".claude/workflows/";
+    const name = editor.name.trim();
+    out.push(line(ink(folder + (name ? name + ".js" : ""), "muted")));
   }
   if (height > 1) out.push(line(ink("Workflow name", "accent", true)));
   const input = textLines("› " + editor.name + "▏", size);
@@ -770,20 +913,20 @@ function saveEditor(editor: SaveEditor, size: number, height: number): Line[] {
 
 function shortcuts(view: View, size: number, selected?: Row): string[] {
   const record = view.snapshot?.record;
-  if (view.save) return ["Enter Save", "Esc Cancel"];
+  if (view.save) return ["Enter Save", "Tab Scope", "Esc Cancel"];
   const save = saveTarget(view)?.status === "completed" ? ["s Save"] : [];
   if (view.page === "history") {
     const nav = view.history.length ? ["↑↓ Select", "↵ Open"] : [];
-    return [...nav, ...save, "n Ask", "d Demo", "? Help", "q Close"];
+    return [...nav, ...save, "n Ask", "m Models", "d Demo", "? Help", "q Close"];
   }
   if (view.page === "compose") {
     const options = parallelQuestion(view) ? ["F8 Limit", "F9 Size"] : [];
-    if (size < 32) return ["↵ Review", "Tab Role", "F7 Mode", ...options, "Esc Back"];
-    return ["Enter Review", "Tab Role", "F7 Mode", ...options, "Esc Discard"];
+    if (size < 32) return ["↵ Review", "F2 Models", "F7 Mode", ...options, "Tab Role", "Esc Back"];
+    return ["Enter Review", "F2 Models", "Tab Role", "F7 Mode", ...options, "Esc Discard"];
   }
   const agent = canControlAgent(view, selected?.agent) ? ["x Stop agent", "r Restart agent"] : [];
   if (view.page === "tree" && record) {
-    const action = runAction(view, selected?.agent);
+    const action = view.agentList ? undefined : runAction(view, selected?.agent);
     const actions = [...agent];
     if (action === "cancel") actions.push("x Cancel run");
     if (action === "resume") actions.push("r Resume run", ...save);
@@ -791,14 +934,16 @@ function shortcuts(view: View, size: number, selected?: Row): string[] {
       actions.push(view.control === "paused" ? "p Continue" : "p Pause");
     const open = selected?.agent
       ? "↵ Details"
+      : view.agentList ? undefined
       : selected && view.collapsed.has(selected.label)
         ? "↵ Expand"
         : "↵ Fold";
-    const nav = selected ? [open] : [];
-    if (size < 39) return [...actions, ...nav, "Esc Runs", "? Help", "o Output", "l Logs", "f Filter"];
+    const nav = selected && open ? [open] : [];
+    if (size < 39) return [...actions, ...nav, "m Models", "Esc Runs", "? Help", "o Output", "l Logs", "f Filter"];
     return [
-      ...(selected ? ["↑↓ Select", open] : []),
+      ...(selected ? ["↑↓ Select", ...nav] : []),
       ...actions,
+      "m Models",
       ...(record.status === "running" ? [view.following ? "a Unfollow" : "a Follow"] : []),
       ...(size >= 64 && view.snapshot!.phases.length > 1 ? ["[] Phase"] : []),
       "o Output",
@@ -809,11 +954,11 @@ function shortcuts(view: View, size: number, selected?: Row): string[] {
     ];
   }
   if (view.page === "help") return ["↑↓ Scroll", "Esc Back"];
-  const nav = view.page === "agent" ? ["[ Prev", "] Next"] : [];
+  const nav = view.page === "agent" ? ["[ Prev", "] Next", "m Models"] : [];
   return [...nav, ...agent, ...save, "↑↓ Scroll", ...(size >= 40 ? ["PgUp PgDn"] : []), "Esc Back", "? Help"];
 }
 
-function keyRows(labels: string[], size: number): Line[] {
+function keyRows(labels: string[], size: number, balance = true): Line[] {
   const groups: string[][] = [[]];
   for (const label of labels) {
     const group = groups.at(-1)!;
@@ -823,7 +968,7 @@ function keyRows(labels: string[], size: number): Line[] {
   // Balance the final rows rather than leaving a single key on its own.
   const last = groups.at(-1)!;
   const prev = groups.at(-2);
-  while (prev && prev.length > last.length + 1 && width([prev.at(-1), ...last].join("  ")) <= size) {
+  while (balance && prev && prev.length > last.length + 1 && width([prev.at(-1), ...last].join("  ")) <= size) {
     last.unshift(prev.pop()!);
   }
   return groups.map((group) => {
@@ -876,6 +1021,11 @@ function runNotice(view: View): Line | undefined {
   return line([ink(label, tone(state.replace(/^resume /, "")), true), " · " + runId + " · " + name]);
 }
 
+function keywordHint(view: View): string {
+  if (view.page !== "compose" || view.ultra || !view.keyword || !hasUltracodeKeyword(view.input)) return "";
+  return view.ignoreKeyword ? "Direct this turn · Alt+W to restore" : "Workflow requested · Alt+W to ignore";
+}
+
 function heading(view: View, size: number, rule: Line): Line[] {
   const title = ink("Codex  /  Workflows", "accent", true);
   const manual = process.env.CODEX_ULTRA_MANUAL && size > 54 ? " · manual ask" : "";
@@ -887,13 +1037,90 @@ function heading(view: View, size: number, rule: Line): Line[] {
     true,
   );
   const toggle = view.page !== "compose" && !view.confirm && !view.save;
-  const notice = runNotice(view);
+  const notice = keywordHint(view) ? line(ink(keywordHint(view), "accent")) : runNotice(view);
   if (size < 38) return [notice ?? line(title), line(mode, toggle ? ink("F7 / u", "muted") : "")];
   const hint = !toggle ? "" : size >= 42 ? "   F7 / u" : size >= 38 ? "  F7" : "";
   return [line(title, [mode, ink(hint, "muted")]), notice ?? rule];
 }
 
+function paneFrame(view: View, columns: number, height: number, color: boolean): string | undefined {
+  if (!view.panes || !view.snapshot || view.save || columns < 62 || height < 7 ||
+      (view.page !== "tree" && view.page !== "agent")) return;
+  const { record, agents } = view.snapshot;
+  const { spacious, margin, room, width } = paneLayout(columns, height);
+  const { done, total } = progress(agents);
+  const state = view.control ?? runState(record);
+  const filter = view.following ? "Following" : view.filter === "all" ? "" : stateLabel(view.filter);
+  const header = [
+    ...(spacious ? [line("━".repeat(width)), line()] : []),
+    line(ink(record.name, "normal", true), ink([record.fakeAgent && "simulated", filter].filter(Boolean).join(" · "), "muted")),
+    line(ink(taskName(record) === record.name ? record.description || record.name : taskName(record), "muted"), ink(done + "/" + total + " agents · " + elapsed(record) + " · " + (spacious && state === "completed" ? "done" : state), spacious ? "muted" : tone(state))),
+    ...(spacious ? [line()] : []),
+  ];
+  const selected = rows(view)[view.cursor];
+  const agentsFocused = inAgentList(view, selected);
+  const canControl = canControlAgent(view, selected?.agent);
+  const filterKey = view.filter === "all" ? "f Filter" : "f " + stateLabel(view.filter);
+  const keys = view.page === "agent"
+    ? ["↑↓ Agent", "j/k Scroll", view.expanded ? "↵ Collapse" : "↵ Expand", "Esc Back"]
+    : agentsFocused ? ["↑↓ Agents", "↵ Details", filterKey, "Esc Back"]
+      : ["↑↓ Phases", "↵ Agents", "Esc Runs"];
+  if (canControl) keys.push("x Stop agent", "r Restart agent");
+  if (!agentsFocused && view.page === "tree" && runAction(view, selected?.agent) === "cancel")
+    keys.push("x Cancel run");
+  if (record.status === "running" && view.control && view.control !== "cancelling")
+    keys.push(view.control === "paused" ? "p Continue" : "p Pause");
+  if (record.status === "completed") keys.push("s Save");
+  keys.push("m Models");
+  if (view.page === "tree") keys.push("o Output");
+  keys.push("? Help");
+  const notice = view.message ? line(ink(view.message, "warn")) : runNotice(view);
+  const tail = view.confirm
+    ? footer(view, width, line(), line(), selected).slice(-1)
+    : [notice ?? keyRows(keys, width, false)[0]!];
+  const render = (row: Line) => paint(row, width, color, true);
+  return [...header.map(render), ...workflowPanes(view, width, room + 2, color), ...(spacious ? [""] : []), ...tail.map(render)]
+    .map(s => " ".repeat(margin) + s).join("\r\n");
+}
+
+function modelFrame(view: View, editor: ModelEditor, columns: number, height: number, color: boolean): string {
+  if (columns < 24 || height < 5) return fit("Enlarge terminal", columns);
+  const size = columns - 2;
+  const choice = currentChoice(editor);
+  const fallback = editor.target === "all" ? "Default" : "Inherit";
+  const field = (key: ModelEditor["field"], label: string, value: string) => {
+    const active = editor.field === key;
+    return line([ink(active ? "› " : "  ", "accent", true), ink(label.padEnd(size < 32 ? 7 : 12), "muted"),
+      ink(value, active ? "success" : "normal", active)], ink(size < 32 ? "‹›" : "‹   ›", "accent", true), active);
+  };
+  const items = [
+    line(ink(size >= 37 ? "Codex models & effort" : "Codex", "normal", true), ink("New runs only", "muted")),
+  ];
+  if (height >= 7) items.push(line(ink("Project · " + (width(view.project) + 10 <= size ? view.project : path.basename(view.project)), "muted")));
+  if (height >= 9) items.push(line());
+  items.push(
+    field("target", size < 32 ? "Scope" : "Apply to", targetName(editor.target)),
+    field("model", "Model", choice.model ?? fallback),
+    field("effort", "Effort", choice.effort ?? fallback),
+  );
+  if (height >= 8) {
+    const hint = editor.target === "all" ? "Individual overrides take priority over these defaults."
+      : /^\d+$/.test(editor.target) ? "Agent numbers follow call order in each new run."
+      : "Matches this exact " + (editor.target.startsWith("label:") ? "label" : "phase") + " in each new run.";
+    items.push(line(ink(hint, "muted")));
+  }
+  if (height >= 10) items.push(line());
+  if (view.message) items.push(line(ink(view.message, "warn")));
+  const keys = size >= 54 ? ["↑↓ Field", "←→ Change", "r Reset", "Enter Save", "Esc Cancel"]
+    : ["↑↓ ←→", "↵ Save", "Esc Back", "r Reset"];
+  items.push(...keyRows(keys, size).slice(0, height - items.length));
+  return items.map(item => " " + paint(item, size, color, true)).join("\r\n");
+}
+
 export function frame(view: View, columns: number, height: number, color: boolean): string {
+  if (view.models) return modelFrame(view, view.models, columns, height, color);
+  const panes = paneFrame(view, columns, height, color);
+  if (panes) return panes;
   if (columns < 24 || height < 7) return fit("Enlarge terminal", columns);
   const pad = columns >= 65 ? 2 : 1;
   const size = columns - pad * 2;
@@ -907,7 +1134,7 @@ export function frame(view: View, columns: number, height: number, color: boolea
   let items: Line[] = [];
   let body: string[] = [];
   if (view.save) {
-    top.push(line(ink("Save project workflow", "normal", true)));
+    top.push(line(ink("Save workflow", "normal", true), ink(saveScope(view.save), "muted")));
     items = saveEditor(view.save, size, room);
     status = line(ink("Name without extension", "muted"));
   } else if (page === "history") {
@@ -954,5 +1181,86 @@ export function frame(view: View, columns: number, height: number, color: boolea
   while (body.length < room) body.push(render(line()));
   return [...top.map(render), ...body, ...footer(view, size, status, rule, all[view.cursor]).map(render)]
     .map((s) => " ".repeat(pad) + s)
+    .join("\r\n");
+}
+
+// Keep the transcript visible. Reserve two lines for navigation and confirmations
+// rather than filling the terminal with the full dashboard's metadata and preview.
+export function compactFrame(view: View, columns: number, height: number, color: boolean): string {
+  if (view.models) return modelFrame(view, view.models, columns, height, color);
+  const panes = paneFrame(view, columns, height, color);
+  if (panes) return panes;
+  const size = columns - 2;
+  if (size < 22 || height < 5) return fit("Enlarge terminal", columns);
+  const room = height - (view.confirm ? 4 : 3);
+  const { page, snapshot } = view;
+  const all = page === "tree" || page === "agent" ? rows(view) : [];
+  const selected = all[view.cursor];
+  const mode = page === "compose" ? parallelQuestion(view) : view.ultra;
+  const label = (mode ? "Ultracode ON" : "Ultracode OFF") + (view.session && size >= 48 ? " · session" : "");
+  let title = "Workflows";
+  let meta = label;
+  let items: Line[];
+  let keys: string[];
+  if (view.save) {
+    title = "Save workflow";
+    meta = saveScope(view.save);
+    items = saveEditor(view.save, size, room);
+    keys = ["↵ Save", "Tab Scope", "Esc Cancel"];
+  } else if (page === "history") {
+    const count = view.history.length;
+    if (count && size >= 37) title += "  " + (view.cursor + 1) + "/" + count;
+    items = count ? history(view, size, Math.min(room, 6)) : [
+      line(ink("No workflows yet", "muted")),
+      line([ink("› ", "accent", true), "Ask about " + path.basename(view.project)], ink("Enter", "success"), true),
+    ];
+    keys = count ? ["↑↓ Select", "↵ Open", "n Ask", "d Demo"] : ["n Ask", "d Offline demo"];
+    keys.push("m Models", "u Mode", "z Expand", "? Help", "Esc Close");
+  } else if (page === "compose") {
+    title = view.design ? "Design question" : "Ask";
+    meta = mode ? view.planSize + " · " + view.maxAgents + " max" : "Direct";
+    if (room >= 4) {
+      const rule = line(ink("─".repeat(size), "rule"));
+      const prefix = "› " + view.input.slice(0, view.caret ?? view.input.length) + "▏";
+      const input = textLines(prefix + view.input.slice(view.caret ?? view.input.length), size);
+      const start = Math.max(0, textLines(prefix, size).length - (room - 2));
+      const lines = input.slice(start, start + room - 2).map(s => {
+        const match = hasUltracodeKeyword(view.input) && mode && /\bultracode\b/i.exec(s);
+        return match ? line([s.slice(0, match.index), ink(match[0], "accent", true), s.slice(match.index + match[0].length)]) : line(s);
+      });
+      items = [rule, ...lines, rule];
+      title += " · " + usage(view);
+    } else items = compose(view, size, room);
+    keys = shortcuts(view, size);
+  } else if (page === "help") {
+    title = "Shortcuts";
+    items = visible(view, help(size), room, false);
+    keys = ["↑↓ Scroll", "Esc Back"];
+  } else {
+    const record = snapshot?.record;
+    title = record ? taskName(record) : "Loading…";
+    if (record) meta = (record.fakeAgent ? "simulated · " : "") + (view.control ?? runState(record));
+    if (page === "tree" && snapshot) {
+      items = tree(view, all, size, room);
+      keys = view.agentList
+        ? ["↑↓ Agents", ...(selected?.agent ? ["↵ Details"] : []), "f Filter", "m Models", "o Output"]
+        : ["↑↓ Select", selected?.agent ? "↵ Details" : "↵ Fold", "m Models", "o Output"];
+      if (record?.status === "running") keys.push(view.following ? "a Unfollow" : "a Follow");
+      keys.push("z Expand", "? Help", "Esc Back");
+    } else {
+      items = visible(view, details(view, size, selected, true), room, false);
+      keys = [...(page === "agent" ? ["[ ] Agents", "m Models"] : []), "↑↓ Scroll", "z Expand", "Esc Back"];
+    }
+  }
+  const hint = keywordHint(view);
+  const head = hint && size > 64 ? line(ink(title, "accent", true), ink(hint, "muted"))
+    : line(ink(title, "accent", true), ink(meta, meta === label && mode ? "success" : "muted"));
+  const notice = view.message ? line(ink(view.message, "warn", true)) : hint && size <= 64 ? line(ink(hint, "accent")) : runNotice(view);
+  if (process.env.CODEX_ULTRA_SESSION === "1") keys = keys.filter(key => key !== "z Expand");
+  const tail = view.confirm
+    ? footer(view, size, line(), line(), selected).slice(-3)
+    : [...(notice ? [notice] : []), ...keyRows(keys, size).slice(0, notice ? 1 : 2)];
+  return [head, ...items.slice(0, room), ...tail]
+    .map(item => " " + paint(item, size, color, true))
     .join("\r\n");
 }

@@ -5,7 +5,14 @@ description: Run a one-off Ultracode investigation, design review, implementatio
 
 # Ultracode
 
-For session-only routing start `codex-ultra --effort ultracode` or use F10 outside the panel. F7 sets the project default and clears this launch override. Inspect `codex-workflow ultracode status --json` for effective mode, keyword and size. In plain `ask` and the panel a standalone ultracode keyword opts in for one question unless disabled with `ultracode keyword off`. Explicit `--mode direct` wins. Set the advisory project size with `ultracode size small|medium|large|unrestricted` or F9 in the parallel editor. In the tree use **a** to follow active work and **[** / **]** to jump phases. Check the final report for unverified batches and repairs.
+To choose Codex workflow subagents, read `agent_settings` or `codex-workflow agents show`. Preserve user preferences. Use `agentSettings` on MCP ask/run_workflow or `--agent-settings` on CLI ask/run/implement/resume for a one-run replacement, for example `{"all":{"model":"gpt-6.2-sol","effort":"high"},"agents":{"phase:Verify":{"model":"gpt-6.3-astra","effort":"xhigh"},"2":{"effort":"medium"}}}`. Rules apply per field from all to phase to label to one-based call number. Only save project changes when requested. Use **m** or **F2** in the workflow panel. Click phases or agents, scroll with the wheel and right-click to go back. Separate native Codex delegations use their own spawn controls.
+
+For a background run, post a concise chat update naming the workflow, its actual phases and the run ID. When it finishes, report the outcome, agent count, elapsed time and reported tokens before the findings. Use `workflow_status` or `codex-workflow wait RUN_ID --json` for evidence. Omit unavailable metrics, flag failures or simulation and never imply that checks ran without evidence.
+
+Use `/effort` for the main model on the native frontend. For workflow agents use `m` in `/workflows`. Tab switches Ultracode, s applies to this session, Enter saves the project default and Esc cancels. Use `/config` for workflow preferences and `/Config` for native Codex preferences. Honor `ignoreKeyword` in `codex-workflow ultracode status --json` for one-turn keyword routing.
+
+
+Use `/effort` and Tab to toggle Ultracode, then s for session only or Enter for the project. Inspect `codex-workflow ultracode status --json` for effective mode, keyword, and size.
 
 Use this user-level skill directly in the current Codex chat. Work from the intended project directory and use the installed executable at `"$HOME/.local/bin/codex-workflow"`. The launcher is optional. An explicit `$ultracode` invocation selects parallel work for the task without changing any saved preference. Never start a workflow from one of its agents.
 
@@ -18,7 +25,7 @@ Use this user-level skill directly in the current Codex chat. Work from the inte
 - Search earlier findings with `"$HOME/.local/bin/codex-workflow" board "words"` before repeating an investigation. Record a verified finding with `board add --source WHERE -- "text"`. Never run `tasks approve` for the user.
 - For the offline demo use `"$HOME/.local/bin/codex-workflow" demo --json`. For preferences use `"$HOME/.local/bin/codex-workflow" ultracode status|on|off|toggle`. For history and results use `"$HOME/.local/bin/codex-workflow" runs --json` and `"$HOME/.local/bin/codex-workflow" show RUN_ID --json`.
 - For live controls use `pause`, `continue`, or `cancel` followed by the run ID. Use `stop-agent RUN_ID INDEX` or `restart-agent RUN_ID INDEX` for an individual active agent. Use `resume RUN_ID --snapshot --json` when replay should use the saved script and `save RUN_ID NAME --user` to register a reusable user workflow. Omit `--user` for project registration. Implementation runs require a fresh `implement` invocation after interruption and cannot be saved or have agents individually restarted.
-- Use `"$HOME/.local/bin/codex-workflow" tui` in a terminal. The `codex-ultra` launcher adds **F6** for the workflow panel and **F7** for the project switch. In the panel, **n** opens the question editor, **Tab** selects design work, and **F8** cycles 6, 12, 24 and 64 calls when Ultracode is on. Press **?** for help.
+Use `/workflows` in Codex to open the dock. Click a phase or agent, scroll with the wheel, and press Esc to go back. For a separate panel use `codex-workflow tui`.
 
 Review scripts and configs before running them. They execute as local code. Check the exit status, `stats.failures`, the actual result and any missing steps. Report the run ID, evidence and gaps. State whether agents were simulated. Inspect relevant project evidence before relying on agent conclusions. For a question about the skill itself, explain it directly. If the skill name is the entire request, ask which task to perform.
 

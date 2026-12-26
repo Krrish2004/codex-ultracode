@@ -5,7 +5,14 @@ description: Create, run, resume, and inspect parallel workflows with Codex Dyna
 
 # Codex Dynamic Workflows
 
-For session-only routing start `codex-ultra --effort ultracode` or use F10 outside the panel. F7 sets the project default and clears this launch override. Inspect `codex-workflow ultracode status --json` for effective mode, keyword and size. In plain `ask` and the panel a standalone ultracode keyword opts in for one question unless disabled with `ultracode keyword off`. Explicit `--mode direct` wins. Set the advisory project size with `ultracode size small|medium|large|unrestricted` or F9 in the parallel editor. In the tree use **a** to follow active work and **[** / **]** to jump phases. Check the final report for unverified batches and repairs.
+To choose Codex workflow subagents, read `agent_settings` or `codex-workflow agents show`. Preserve user preferences. Use `agentSettings` on MCP ask/run_workflow or `--agent-settings` on CLI ask/run/implement/resume for a one-run replacement, for example `{"all":{"model":"gpt-6.2-sol","effort":"high"},"agents":{"phase:Verify":{"model":"gpt-6.3-astra","effort":"xhigh"},"2":{"effort":"medium"}}}`. Rules apply per field from all to phase to label to one-based call number. Only save project changes when requested. Use **m** or **F2** in the workflow panel. Click phases or agents, scroll with the wheel and right-click to go back. Separate native Codex delegations use their own spawn controls.
+
+For a background run, post a concise chat update naming the workflow, its actual phases and the run ID. When it finishes, report the outcome, agent count, elapsed time and reported tokens before the findings. Use `workflow_status` or `codex-workflow wait RUN_ID --json` for evidence. Omit unavailable metrics, flag failures or simulation and never imply that checks ran without evidence.
+
+Use `/effort` for the main model on the native frontend. For workflow agents use `m` in `/workflows`. Tab switches Ultracode, s applies to this session, Enter saves the project default and Esc cancels. Use `/config` for workflow preferences and `/Config` for native Codex preferences. Honor `ignoreKeyword` in `codex-workflow ultracode status --json` for one-turn keyword routing.
+
+
+Use `/effort` and Tab to toggle Ultracode, then s for session only or Enter for the project. Inspect `codex-workflow ultracode status --json` for effective mode, keyword, and size.
 
 Run `codex-workflow` from the intended project directory. The user-level executable is at `~/.local/bin/codex-workflow` and can be used in a running regular Codex chat. Use the `$ultracode` skill for a one-off Ultracode task. Its saved project mode is managed with `"$HOME/.local/bin/codex-workflow" ultracode on|off|toggle|status` and applies to the Git working tree or directory.
 
@@ -19,7 +26,7 @@ Use `"$HOME/.local/bin/codex-workflow" list` to find project and user workflows 
 
 Use `runs` and `show RUN_ID` for history. Use `resume RUN_ID --snapshot` to replay with the saved script. Replay can reuse the completed matching prefix and rerun script side effects. `save RUN_ID NAME` registers the saved script in project scope. Add `--user` for user scope. Inspect `stats.failures`, the result and any missing evidence before reporting success.
 
-Use `"$HOME/.local/bin/codex-workflow" tui` for the terminal dashboard or `"$HOME/.local/bin/codex-workflow" demo --json` for a result from simulated agents. The `codex-ultra` launcher adds **F6** for the project panel and **F7** for the project toggle. In the panel, **n** opens the question editor, **Tab** selects a role, **F8** in the question editor cycles the cap through 6, 12, 24 and 64 with Ultracode on, and **?** opens help. Closing the panel leaves runs active. The CLI supports `pause RUN_ID`, `continue RUN_ID`, `cancel RUN_ID`, `stop-agent RUN_ID INDEX` and `restart-agent RUN_ID INDEX`. Use `serve` when the user wants the web viewer.
+Use `/workflows` in Codex to open the dock. Click a phase or agent, scroll with the wheel, and press Esc to go back. For a separate panel use `codex-workflow tui`.
 
 To write a custom workflow, first read `~/.local/share/codex-dynamic-workflows/docs/authoring.md`. It covers every function, shared context, handoffs, quality patterns, recipes for writing your own checks, budgets and repeatable scripts. Check a script with `validate FILE --strict`. `compose -- "task"` has an agent write one.
 

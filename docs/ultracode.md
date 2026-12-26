@@ -2,7 +2,7 @@
 
 ## Use it in Codex
 
-Start a new session with `codex-ultra`. At an empty Codex prompt, type `/ultracode` and press **Space** to insert `$ultracode`. **Tab** and **Enter** also expand the command when it is typed on its own. Type your task and press **Enter** to submit it. This invokes Ultracode for one task. Use **F7** to toggle the saved project preference.
+When the standalone default launcher is installed, use `codex` or `codex resume` with your usual model and profile. `codex-stock` opens the original CLI directly. Scripts, SDK calls and service commands use stock Codex automatically. The optional `codex-ultra` entry point selects its own profile. At an empty Codex prompt, type `/ultracode` and press **Space** to insert `$ultracode`. **Tab** and **Enter** also expand the command when it is typed on its own. Type your task and press **Enter** to submit it. This invokes Ultracode for one task. Use `/effort` and Tab to toggle the project preference.
 
 In a regular Codex chat or an existing session, type `$ultracode` followed by the task directly. The user-level skill is installed in `~/.codex/skills/ultracode/` and runs `~/.local/bin/codex-workflow` from the intended project directory.
 
@@ -43,7 +43,7 @@ Routine investigation uses GPT-6.2-Sol at high effort. Planning, design and deci
 Use `codex-ultra --effort ultracode` or `codex-ultra --ultracode` to start with a temporary override.
 The setting belongs to that launcher and its project. A separate launcher can use another setting.
 Within the launch, `codex-workflow ultracode session on|off|toggle` changes only that override.
-Setting the project mode explicitly or pressing F7 clears the current override and uses the new
+Setting the project mode explicitly clears the current override and uses the new
 project default. The status JSON reports the effective state, session flag, keyword preference and size.
 
 A standalone word `ultracode` in an `ask` task or panel question activates parallel work for that
@@ -57,18 +57,71 @@ limit. Each can request a follow-up for its own batch. Follow-ups run concurrent
 review checks new evidence if capacity allows. The workflow reserves a final synthesis call
 and flags missing reports, unreviewed findings and unchecked repairs.
 
+## Effort and session switch
+
+In `codex`, type `/effort`. Use ←/→ or click the slider for the current chat model’s reasoning level.
+**Tab** switches automatic Ultracode routing independently. **s** applies changes to this session
+only. **Enter** uses the same scope rules as Codex’s model picker and saves an Ultracode toggle for the project. **Esc** cancels. Use `/model` to switch models.
+The native picker reads the supported levels and current effort from the active Codex thread.
+The standalone effort editor and fallback client can only change workflow defaults. They cannot
+change a running chat model. Use **m** inside `/workflows` to set agent-specific overrides.
+Type `/config` for workflow preferences, or `/Config` for the original Codex settings.
+Outside the launcher use `codex-workflow effort` or `codex-workflow config`. Session-only changes
+require a launcher. A direct Codex delegation uses the main agent's native spawn options.
+
+In the bundled native frontend, a standalone keyword in the chat composer displays a one-turn
+hint. **Alt+W** changes the trigger without editing the message. It does not disable an already
+enabled project preference. The launcher communicates that choice to the CLI using its private
+session directory. Explicit `--mode` still overrides routing.
+
+## Choose models and reasoning effort
+
+Press **m** in history, the phase view or agent details. Press **F2** while composing.
+Use ↑/↓ to select a field, ←/→ to cycle values, or the mouse wheel over a field.
+Set **Apply to** to all agents, a call number, a named phase or an agent label.
+Press **Enter** to save, **r** to clear the selected rule, or **Esc** to discard the draft.
+Changes apply to future Codex workflow runs in this project. Running calls retain their settings.
+
+The main agent can read project settings with `agent_settings` on the workflow MCP server.
+Pass a complete `settings` object to replace the project preferences, or pass `agentSettings`
+to `ask` or `run_workflow` to replace them for one run. The same interface is available from the CLI.
+
+```bash
+codex-workflow agents show
+codex-workflow agents set --agent-settings '{"all":{"model":"gpt-6.2-sol","effort":"high"},"agents":{"phase:Verify":{"model":"gpt-6.3-astra","effort":"xhigh"},"2":{"effort":"medium"}}}'
+codex-workflow ask --mode ultra --agent-settings '{"all":{"model":"gpt-6.3-astra","effort":"xhigh"}}' -- "Review the project"
+codex-workflow agents reset
+```
+
+Each field inherits in order from workflow defaults, all agents, phase, label and finally the
+one-based call number. Keys such as `label:Read guide` and `phase:Verify` match exactly. Numbers
+follow dispatch order, which can differ across plans. Resume reuses the recorded choices unless
+overridden. Permission boundaries are selected before model overrides. Other providers and
+the parent Codex model are independent. The CLI accepts custom model IDs for compatible providers.
+Actual availability depends on the selected account. The TUI omits unsupported effort choices
+for known models. Model and effort are recorded for new calls; token counts require usage data.
+
 ## Panel and controls
 
-Open `codex-workflow tui [RUN_ID]` in a terminal. The optional `codex-ultra` launcher adds a project-scoped panel and status bar through a private tmux session. Use `codex-ultra -C /path/to/project` to launch in a specific project. The launcher uses `~/.codex/codex-ultra.config.toml` when it is installed and you did not select a profile. Automatic routing is guided by instructions to the interactive agent. Sessions with custom developer instructions use explicit skill or CLI requests.
+Open `codex-workflow tui [RUN_ID]` in a terminal. It draws below the current prompt and leaves earlier terminal output visible. Press **z** to expand it or start with `--fullscreen`. The editor supports arrow keys, Home, End, Delete, Ctrl+A and Ctrl+E.
+
+In the launcher, type `/workflows` at the empty prompt and press Enter to open a dock below the conversation with up to 12 rows. On terminals with fewer than 12 usable rows it starts zoomed. Closing the dock leaves the Codex conversation and any detached workflows running.
+
+At 62 columns and seven panel rows or more, the workflow view places phases beside agents. Agent details keep the agent list visible beside the prompt, recent tool metadata and outcome. Smaller terminals use a single list. Older runs may lack timing or usage.
+
+The optional `codex-ultra` launcher adds a project-scoped panel through a private tmux session. Use `codex-ultra -C /path/to/project` to launch in a specific project. The launcher uses `~/.codex/codex-ultra.config.toml` when it is installed and you did not select a profile. Automatic routing is guided by instructions to the interactive agent. Sessions with custom developer instructions use explicit skill or CLI requests.
 
 | Key | Action |
 | --- | --- |
-| **F10** | Toggle this launch only, outside the panel. |
+| **m / F2** | Open model and effort settings. Use F2 in the editor. |
+| **Mouse** | Click a phase, agent, prompt or shortcut. Scroll with the wheel. Right-click to go back. |
+| **Alt+W** | Ignore or restore the keyword for this question in the workflow editor. |
+| **Enter** | Enter the agent list from phases, then open the selected agent. In details, expand or collapse the prompt and activity. |
+| **↑ / ↓** | Navigate phases and agents. In details, switch agents and use **j / k** to scroll. |
 | **F9** | Cycle the saved plan size in the parallel question editor. |
 | **a** | Follow the newest running agent in the tree. Manual navigation stops following. |
 | **[** and **]** | Jump to the previous or next phase in the tree, or switch agents in details. |
-| **F6** | Open the panel from the launcher or close the panel. Active runs continue. |
-| **F7** or **u** | Toggle Ultracode for this project. Use F7 in the question editor or launcher. |
+| **z** | Switch the standalone viewer between inline and full screen outside the editor. |
 | **n**, **Tab**, **F8**, **Enter** | Open the question editor, switch the question between regular and design work, cycle the Ultracode call limit through 6, 12, 24 and 64, then review the question before launching. Confirm with **y**. |
 | **↑** / **↓**, **j** / **k**, **Enter** / **→**, **Esc** / **←** | Navigate, inspect a row or phase, and go back. |
 | **[** / **]** | Show the previous or next visible agent from agent details. |
@@ -77,7 +130,7 @@ Open `codex-workflow tui [RUN_ID]` in a terminal. The optional `codex-ultra` lau
 | **x** or **r** on an active agent | Request a stop or restart from the tree or agent details, then confirm. |
 | **x** on a phase | Request cancellation of the active run, then confirm. |
 | **r** on a finished run, or on a phase of an interrupted run | Request replay from the journal, then confirm. Use the CLI to replay the saved snapshot specifically. |
-| **s**, **d**, **q** | Save an eligible completed run as a project workflow, start the offline demo from history, or close the panel. |
+| **s**, **d**, **q** | Save an eligible completed run (Tab switches between project and user), start the offline demo from history, or close the panel. |
 
 From the CLI, use `runs --json` to find a run and `show RUN_ID --json` to inspect it. Run controls take the run ID. Individual controls also take the active agent's positive index from the run view.
 
@@ -161,7 +214,7 @@ The MCP `ask` tool also accepts `size`, `design` and `concurrency` (1–64). Thi
 
 ## Attribution and evidence
 
-Ultracode is an independently implemented user-level Codex skill and terminal runner inspired by Claude Code Dynamic Workflows. The optional launcher provides a tmux overlay and a project preference. Stock Codex has no native toggle for this integration. The bundled read-only workflow uses local project scope and a six-call default. [Anthropic's Dynamic Workflows documentation](https://code.claude.com/docs/en/workflows).
+Ultracode is an independently implemented user-level Codex skill and terminal runner inspired by Claude Code Dynamic Workflows. The optional launcher provides a tmux bottom dock and a project preference. Stock Codex has no native toggle for this integration. The bundled read-only workflow uses local project scope and a six-call default. [Anthropic's Dynamic Workflows documentation](https://code.claude.com/docs/en/workflows).
 
 The saved records from three Claude Code sessions show phase overlap, per-agent errors in completed runs, and mixed cached and fresh work. [Sanitized session analysis](claude-run-evidence.md).
 
@@ -188,6 +241,16 @@ establish identical runtime behavior or comparative performance.
 | --- | --- | --- |
 | 105078623 | Per-turn keyword | Task parser and editor |
 | 105086043 | Session preference | Private launcher override |
-| 110046570 | Workflow history | F6 dashboard |
+| 110046570 | Workflow history | `/workflows` dashboard |
 | 112756622 | Planning sizes | Project defaults, CLI and F9 |
 | 113860180 | Batched verification | Parallel batch checks and repair review |
+
+## Native Codex footer
+
+Register the MCP server as above, start Codex, and use `/statusline` → **Choose a status line provider** → **Codex Ultracode**. To set it in your Codex configuration instead, add the following key inside the existing `[tui]` table.
+
+```toml
+status_line_provider = { server = "codex-workflow", tool = "workflow_footer" }
+```
+
+The footer shows model, directory and thread, plus the current project's active workflow or the latest completion for 60 seconds. Its fraction measures finished calls among calls dispatched so far. Token counts appear only when reported. Parallel runs in the same project share the meter. The native footer is independent of the launcher. The /workflows panel requires the launcher. The standard Codex binary retains its native transcript. The optional custom frontend in the launcher renders agent lifecycle rows and direct workflow MCP cards. See [native frontend](native-frontend.md).

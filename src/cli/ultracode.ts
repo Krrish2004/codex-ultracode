@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
-import { existsSync, realpathSync, readFileSync } from "node:fs";
+import { existsSync, realpathSync, readFileSync, lstatSync } from "node:fs";
 import { readFile, readdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { atomicWriteFile } from "../atomic-file.js";
 import { runsDir, workflowDataDir } from "../paths.js";
+import type { RunRecord } from "../run-store.js";
 import type { RunFlags } from "./commands.js";
 
 export const builtInAskPath = fileURLToPath(new URL("../../workflows/ask.js", import.meta.url));
@@ -16,7 +17,10 @@ export function isUltracodeAgentLimit(value: number): boolean {
 export function projectRoot(cwd: string): string {
   const start = realpathSync(cwd);
   for (let dir = start; ; dir = path.dirname(dir)) {
-    if (existsSync(path.join(dir, ".git"))) return dir;
+    // An empty .git left in a shared parent must not merge unrelated projects.
+    const marker = path.join(dir, ".git");
+    const stat = lstatSync(marker, { throwIfNoEntry: false });
+    if (stat?.isFile() || (stat?.isDirectory() && existsSync(path.join(marker, "HEAD")))) return dir;
     if (dir === path.dirname(dir)) return start;
   }
 }
@@ -94,8 +98,17 @@ export class ProjectMode {
     return this.write(this.file + ".size", { size });
   }
 
-  setKeyword(keyword: boolean): Promise<void> {
-    return this.write(this.file + ".keyword", { keyword });
+  keywordIgnored(): boolean {
+    return !!this.session && existsSync(path.join(path.dirname(this.session), "ignore-keyword"));
+  }
+
+  async setKeyword(keyword: boolean): Promise<void> {
+    await this.write(this.file + ".keyword", { keyword });
+    if (this.session) {
+      const marker = path.join(path.dirname(this.session), "keyword-off");
+      if (keyword) await rm(marker, { force: true });
+      else await atomicWriteFile(marker, "");
+    }
   }
 
   async change(action: "on" | "off" | "toggle", sessionOnly = false): Promise<boolean> {
@@ -113,20 +126,58 @@ export class ProjectMode {
   }
 }
 
-// Only inspect locked runs for the tmux status bar. Never include user-supplied text.
-async function projectProgress(project: string): Promise<string> {
+const compactTokens = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+
+function statusWorkflowName(name: unknown): string {
+  if (typeof name !== "string") return "Workflow";
+  // The tmux status line accepts format directives. Permit only display text here.
+  const text = name.slice(0, 128).replace(/[^\p{L}\p{N}._-]+/gu, " ").trim();
+  const chars = [...text];
+  return chars.length > 18 ? chars.slice(0, 17).join("") + "…" : text || "Workflow";
+}
+
+function recentPath(project: string): string {
+  return path.join(workflowDataDir(), "status", createHash("sha256").update(project).digest("hex") + ".json");
+}
+
+export async function recordFinish(cwd: string, name: string, state: string, startedAt: number,
+  finished: number, agents: number, tokens: number): Promise<void> {
+  const at = Date.now();
+  await atomicWriteFile(recentPath(projectRoot(cwd)), JSON.stringify({
+    name: statusWorkflowName(name), state, at, seconds: Math.floor((at - startedAt) / 1000), finished, agents, tokens,
+  }));
+}
+
+async function recentProgress(project: string): Promise<string> {
+  try {
+    const item = JSON.parse(await readFile(recentPath(project), "utf8"));
+    const { state, at, seconds, finished, agents, tokens } = item;
+    if (!["completed", "partial", "failed", "cancelled"].includes(state) ||
+        ![at, seconds, finished, agents, tokens].every(n => Number.isSafeInteger(n) && n >= 0) ||
+        finished > agents || Date.now() - at > 60_000 || at > Date.now()) return "";
+    const bars = agents ? Math.floor(8 * finished / agents) : 0;
+    const meter = agents ? " " + "▰".repeat(bars) + "▱".repeat(8 - bars) + " " + finished + "/" + agents : "";
+    return " · " + statusWorkflowName(item.name) + meter + " · " + seconds + "s" +
+      (tokens ? " · " + compactTokens.format(tokens).toLowerCase() + " tokens" : "") + " · " + state;
+  } catch {
+    return "";
+  }
+}
+
+// Inspect only locked runs. Read live counters through the control socket instead of replaying events.
+export async function projectProgress(project: string): Promise<string> {
   const home = workflowDataDir();
   const dir = runsDir(home);
   const locks = (await readdir(dir).catch(() => [])).filter((name) => name.endsWith(".lock"));
-  if (!locks.length) return "";
-  const { controlRun } = await import("./control.js");
-  const states = await Promise.all(
+  if (!locks.length) return recentProgress(project);
+  const { readRunOverview } = await import("./control.js");
+  const runs = await Promise.all(
     locks.map(async (file) => {
       const id = file.slice(0, -5);
       try {
-        const record = JSON.parse(await readFile(path.join(dir, id + ".json"), "utf8"));
+        const record: RunRecord = JSON.parse(await readFile(path.join(dir, id + ".json"), "utf8"));
         if (record.status === "running" && record.cwd && projectRoot(record.cwd) === project) {
-          return await controlRun(home, id, "status");
+          return { record, ...await readRunOverview(home, id) };
         }
       } catch {
         /* The run may have just ended. */
@@ -134,12 +185,24 @@ async function projectProgress(project: string): Promise<string> {
       return undefined;
     }),
   );
-  return ["running", "paused", "cancelling"]
-    .map((state) => {
-      const count = states.filter((s) => s === state).length;
-      return count ? "  ·  " + count + " " + state : "";
-    })
-    .join("");
+  const active = runs.filter(run => run !== undefined).sort((a, b) => b.record.startedAt - a.record.startedAt);
+  const latest = active[0];
+  if (!latest) return recentProgress(project);
+  const counts = { running: 0, paused: 0, cancelling: 0 };
+  for (const { state } of active) counts[state]++;
+  const states = Object.entries(counts).filter(([, count]) => count).map(([state, count]) => `${count} ${state}`);
+  const parts = [states.join(", "), statusWorkflowName(latest.record.name)];
+  const { metrics } = latest;
+  if (metrics?.agents) {
+    const bars = Math.floor(4 * metrics.finished / metrics.agents);
+    parts.push(`${"▰".repeat(bars)}${"▱".repeat(4 - bars)} ${metrics.finished}/${metrics.agents}`);
+  }
+  if (Number.isFinite(latest.record.startedAt)) {
+    const seconds = Math.max(0, Math.floor((Date.now() - latest.record.startedAt) / 1000));
+    parts.push(seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, "0")}s`);
+  }
+  if (metrics?.tokens) parts.push(`${compactTokens.format(metrics.tokens).toLowerCase()} tok`);
+  return " · " + parts.join(" · ");
 }
 
 export async function modeCommand(
@@ -163,7 +226,7 @@ export async function modeCommand(
   const settings = await mode.settings();
   const { enabled, size, keyword, session } = settings;
   const label = enabled ? "ON" : "OFF";
-  if (flags.json) console.log(JSON.stringify({ ...settings, project: mode.root }));
+  if (flags.json) console.log(JSON.stringify({ ...settings, ...(mode.keywordIgnored() && { ignoreKeyword:true }), project: mode.root }));
   else if (flags.short) console.log(label + (flags.progress ? (session ? " · session" : "") + " · " + size + await projectProgress(mode.root) : ""));
   else
     console.log(
@@ -190,12 +253,13 @@ export async function builtInCommand(action: "ask" | "demo", task: string, flags
     return 2;
   }
   const base = fileURLToPath(new URL("../../workflows/", import.meta.url));
-  const settings = await new ProjectMode(workflowDataDir(), flags.cwd ?? process.cwd()).settings();
+  const mode = new ProjectMode(workflowDataDir(), flags.cwd ?? process.cwd());
+  const settings = await mode.settings();
   const ultra =
     demo ||
     (flags.mode
       ? flags.mode === "ultra"
-      : settings.enabled || (settings.keyword && hasUltracodeKeyword(task)));
+      : settings.enabled || (settings.keyword && !mode.keywordIgnored() && hasUltracodeKeyword(task)));
   if (demo) process.env.CODEX_WORKFLOW_FAKE_AGENT = "1";
   const maxAgents = Number(flags["max-agents"] ?? 6);
   if (!demo && ultra && !isUltracodeAgentLimit(maxAgents)) {

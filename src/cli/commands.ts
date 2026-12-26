@@ -20,6 +20,7 @@ import type {
   WorkflowAgentCall,
   WorkflowAgentMeta,
   WorkflowAgentRunner,
+  WorkflowMeta,
   WorkflowProgressEvent,
   WorkflowRunnerResolver,
 } from "../types.js";
@@ -46,12 +47,13 @@ import { AgentControls, openControl, type RunControl } from "./control.js";
 import { FileWorkflowJournal } from "../journal.js";
 import { protectReplayWrites, replayJournal } from "./replay.js";
 import { observeCall, type AgentCall } from "./snapshot.js";
-import { builtInAskPath, isUltracodeAgentLimit, projectRoot } from "./ultracode.js";
+import { builtInAskPath, isUltracodeAgentLimit, projectRoot, recordFinish } from "./ultracode.js";
 import { parseTokenBudget, extractTokenBudget } from "../budget.js";
 import type { Board } from "../board.js";
 import { notifyFinished, takeNotifyFlag } from "./detach.js";
 import { parseCheckArgv } from "./check.js";
 import type { Implementation } from "./implementation.js";
+import { readAgentSettings, type AgentSettings } from "../agent-settings.js";
 import { agentTypeResolver } from "../agent-types.js";
 import { addUsage, EMPTY_USAGE, formatUsage } from "../usage.js";
 import type { UsagePricing } from "../types.js";
@@ -59,6 +61,7 @@ import type { UsagePricing } from "../types.js";
 const exec = promisify(execFile);
 
 export interface RunFlags {
+  agentSettings?: AgentSettings;
   user?: boolean;
   snapshot?: boolean;
   check?: string;
@@ -159,6 +162,7 @@ export async function implementCommand(task: string | undefined, flags: RunFlags
   return executeRun({ script, scriptPath: implementationScript, args: { task: request.task, maxAgents, design: !!flags.design } },
     `wf_${randomId()}`, cwd, {
       config: implementationConfig,
+      ...(flags.agentSettings && { agentSettings: flags.agentSettings }),
       "max-agents": String(maxAgents),
       "agent-retries": "0",
       "no-web": true,
@@ -270,6 +274,7 @@ export async function resumeCommand(runId: string | undefined, flags: RunFlags):
     flags.config = record.runner.configPath;
     configFromRecordPath = record.runner.configPath;
   }
+  flags.agentSettings ??= record.runner?.agentSettings ?? {};
   if (flags.provider === undefined && record.runner?.defaultProvider !== undefined) flags.provider = record.runner.defaultProvider;
 
   return executeRun(input, runId, cwd, flags, {
@@ -310,6 +315,7 @@ async function executeRun(
     // than surfacing mid-run as an unhandled throw that leaves an orphaned "running" record (see D1).
     parseAgentTimeoutFlag(flags["agent-timeout"]); // throws on a negative value
     numericOptions = parseControllerNumericFlags(flags);
+    flags = { ...flags, agentSettings: flags.agentSettings ?? await readAgentSettings(cwd) };
     loadedConfig = await loadProviderConfigForRun(cwd, dataDir, flags, options.implementation !== undefined);
     if (loadedConfig) {
       process.stderr.write(`${dim("▸")} Providers: ${dim(loadedConfig.path)} (${Object.keys(loadedConfig.config.providers).length})\n`);
@@ -378,9 +384,9 @@ async function executeRun(
       if (prior?.args !== undefined) input.args = prior.args;
     }
 
-    // Surface the declared pipeline (meta.phases, in order) so the viewer can order and pre-render the
-    // phases before any agent runs — independent of which phases the script actually enters via phase().
-    const declaredPhases = await readDeclaredPhases(input);
+    // Surface the workflow name and declared pipeline before any agent runs.
+    const workflowMeta = await readWorkflowMeta(input);
+    const declaredPhases = workflowMeta?.phases?.map(phase => phase.title);
 
     const startedAt = Date.now();
     const baseRecord: RunRecord = {
@@ -390,7 +396,7 @@ async function executeRun(
       ...(options.implementation && { implementation: true }),
       ...(strict ? { strict } : {}),
       limits: { ...numericOptions, ...(flags["agent-timeout"] !== undefined ? { agentTimeoutMs: Number(flags["agent-timeout"]) } : {}) },
-      name: options.resumeRecord?.name ?? input.name ?? path.basename(String(input.scriptPath ?? "inline")),
+      name: options.resumeRecord?.name ?? workflowMeta?.name ?? input.name ?? path.basename(String(input.scriptPath ?? "inline")),
       ...(options.resumeRecord?.description ? { description: options.resumeRecord.description } : {}),
       status: "running",
       source: snapshotRecord?.source ?? (input.name ? "named" : input.scriptPath ? "scriptPath" : "inline"),
@@ -451,6 +457,7 @@ async function executeRun(
       usage,
     });
     const onProgress = (event: WorkflowProgressEvent): void => {
+      if (event.type === "agent") event = { ...event, observedAt: Date.now() };
       observeCall(agentCalls, event);
       if (event.type === "log") logs.push(event.message);
       if (event.type === "phase") phases.add(event.title);
@@ -466,6 +473,13 @@ async function executeRun(
       await eventLog.close();
       await server?.drainRun(runId);
       await eventLog.remove();
+      const calls = [...agentCalls.values()];
+      const partial = calls.some(call => call.state === "failed" || call.state === "skipped");
+      const state = event.status === "completed" && partial ? "partial" : String(event.status);
+      // A footer update must never change the recorded outcome of a finished run.
+      await recordFinish(cwd, String(event.name ?? baseRecord.name), state, startedAt,
+        calls.filter(call => call.state !== "started").length, calls.length,
+        usage.input + usage.output).catch(() => {});
       if (notify) await notifyFinished(baseRecord.name, runId, String(event.status));
     };
 
@@ -495,7 +509,11 @@ async function executeRun(
     const agentControls = new AgentControls();
     control = await openControl(dataDir, runId, () => {
       if (!interrupted) onInterrupt();
-    }, agentControls, !options.implementation).catch(error => {
+    }, agentControls, !options.implementation, () => ({
+      finished: [...agentCalls.values()].filter(call => call.state !== "started").length,
+      agents: agentCalls.size,
+      tokens: usage.input + usage.output,
+    })).catch(error => {
       process.stderr.write("Live controls unavailable: " + String(error) + "\n");
       return undefined;
     });
@@ -512,7 +530,10 @@ async function executeRun(
       }
       const controller = new WorkflowController({
         cwd,
-        runner: implementation?.resolve ?? runner,
+        runner: implementation && runner.resolveOptions
+          ? Object.assign(implementation.resolve, { resolveOptions: runner.resolveOptions })
+          : implementation?.resolve ?? runner,
+        ...(flags.agentSettings && { agentSettings: flags.agentSettings }),
         agentControls,
         journal: options.resumeRecord ? replayJournal(protectedWrites?.journal ?? journal, options.resumeRecord, index => {
           onProgress({ type: "log", message: "Replay boundary at agent " + index + ". Executing the remaining calls." });
@@ -576,7 +597,7 @@ async function executeRun(
         result: output.result,
         ...(output.scriptPath ? { scriptPath: output.scriptPath } : {}),
       });
-      await finishEvents({ type: "run-finished", status: "completed" });
+      await finishEvents({ type: "run-finished", status: "completed", name: output.workflowName });
 
       if (json) {
         process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
@@ -945,7 +966,7 @@ async function loadProviderConfigForRun(
   if (!configPath) {
     if (process.env.CODEX_WORKFLOW_FAKE_AGENT) return undefined;
     throw new WorkflowInputError(
-      "no provider config found — create codex-workflow.config.ts in this project (or the data dir), or pass --config <path>. See README › Provider config.",
+      "no provider config found — create codex-workflow.config.ts in this project (or the data dir), or pass --config <path>. See docs/reference.md#provider-config.",
     );
   }
   if (!implementation && await matchesBundledPath(configPath, implementationConfig)) {
@@ -1133,6 +1154,7 @@ function resolveRunnerConfig(flags: RunFlags, loaded?: LoadedProviderConfig): Ru
     config.configHash = loaded.hash;
   }
   if (flags.provider) config.defaultProvider = flags.provider;
+  if (flags.agentSettings?.all || flags.agentSettings?.agents) config.agentSettings = flags.agentSettings;
   return config;
 }
 
@@ -1212,13 +1234,11 @@ function looksLikeWorkflowPath(target: string): boolean {
   return target.includes("/") || target.includes("\\") || /\.(m?[jt]s)$/.test(target);
 }
 
-/** Parses meta.phases titles for the declared pipeline order. Best-effort (CLI runs are path-based). */
-async function readDeclaredPhases(input: WorkflowInput): Promise<string[] | undefined> {
+async function readWorkflowMeta(input: WorkflowInput): Promise<WorkflowMeta | undefined> {
   try {
     const script = input.scriptPath ? await readFile(String(input.scriptPath), "utf8") : input.script;
     if (!script) return undefined;
-    const phases = parseWorkflowScript(script).meta.phases;
-    return phases?.length ? phases.map((phase) => phase.title) : undefined;
+    return parseWorkflowScript(script).meta;
   } catch {
     return undefined; // fall back to executed-phase order
   }

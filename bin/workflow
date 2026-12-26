@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -eu
+app="$HOME/.local/share/codex-dynamic-workflows"
+export PATH="$app/runtime/bin:$HOME/.local/bin:$PATH"
+export BUN_PATH="$app/runtime/bin/bun"
+exec "$app/runtime/bin/node" "$app/dist/cli.js" "$@"

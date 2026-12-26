@@ -115,7 +115,7 @@ export async function waitCommand(runId: string | undefined, flags: { json?: boo
     return 2;
   }
   const { record, state } = await waitForRun(runId, timeout === undefined ? {} : { timeoutMs: timeout * 1000 });
-  if (flags.json) console.log(JSON.stringify({ runId, state, result: record?.result, error: record?.error }));
+  if (flags.json) console.log(JSON.stringify({ runId, state, name: record?.name, agents: record?.agentCount, durationMs: record?.durationMs, usage: record?.usage, failures: record?.failures, result: record?.result, error: record?.error }));
   else {
     console.log(`${runId}: ${state}${record?.error ? ` — ${record.error}` : ""}`);
     if (state === "completed") console.log(typeof record?.result === "string" ? record.result : JSON.stringify(record?.result, null, 2));

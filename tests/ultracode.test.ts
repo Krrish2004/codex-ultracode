@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { controlRun, openControl } from "../src/cli/control.js";
 
 const exec = promisify(execFile);
 const cli = path.resolve("dist/cli.js");
@@ -60,7 +61,6 @@ test("the same question has one agent in direct mode and verified fan-out with U
 test("launcher scope, keyword routing and advisory size stay independent", async (t) => {
   const cwd = await mkdtemp(path.join(tmpdir(), "ultra-settings-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
-  const { writeFile } = await import("node:fs/promises");
   await writeFile(path.join(cwd, "project"), cwd);
   const invoke = async (session: boolean, ...args: string[]) => JSON.parse((await exec(process.execPath, [cli, "--json", ...args], {
     cwd, env: { ...process.env, CODEX_WORKFLOW_HOME: cwd, CODEX_WORKFLOW_FAKE_AGENT: "1", CODEX_ULTRA_RUNTIME: session ? cwd : "" },
@@ -81,4 +81,38 @@ test("launcher scope, keyword routing and advisory size stay independent", async
   const record = JSON.parse(await readFile(path.join(cwd, "runs", run.runId + ".json"), "utf8"));
   assert.equal(record.args.size, "large");
   assert.equal((await mode("status")).enabled, false);
+});
+
+test("short progress shows live control metrics for the current project", { skip: process.platform === "win32" }, async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), "ultra-meter-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const runs = path.join(home, "runs");
+  const cwd = path.join(home, "project");
+  const other = path.join(home, "other");
+  await Promise.all([mkdir(runs), mkdir(cwd), mkdir(other)]);
+  const saveRunning = async (id: string, name: string, dir: string, age: number) => {
+    await Promise.all([
+      writeFile(path.join(runs, `${id}.lock`), ""),
+      writeFile(path.join(runs, `${id}.json`), JSON.stringify({ name, status: "running", cwd: dir, startedAt: Date.now() - age })),
+    ]);
+  };
+  await Promise.all([
+    saveRunning("active", "docs-demo#[red] \u001b[31m", cwd, 12_000),
+    saveRunning("paused", "older-workflow", cwd, 20_000),
+    saveRunning("foreign", "outside-project", other, 5000),
+    saveRunning("stale", "missing-control", cwd, 1000),
+  ]);
+  const controls = [];
+  try {
+    controls.push(await openControl(home, "active", () => {}, undefined, true, () => ({ finished: 2, agents: 4, tokens: 12_345 })));
+    controls.push(await openControl(home, "paused", () => {}));
+    controls.push(await openControl(home, "foreign", () => {}));
+    await controlRun(home, "paused", "pause");
+    const { stdout } = await exec(process.execPath, [cli, "ultracode", "status", "--short", "--progress"], {
+      cwd, env: { ...process.env, CODEX_WORKFLOW_HOME: home, CODEX_ULTRA_RUNTIME: "" },
+    });
+    assert.match(stdout.trim(), /^OFF · medium · 1 running, 1 paused · docs-demo [\p{L}\p{N} ]+ · ▰▰▱▱ 2\/4 · \d+s · 12\.3k tok$/u);
+  } finally {
+    await Promise.all(controls.map(control => control.close()));
+  }
 });

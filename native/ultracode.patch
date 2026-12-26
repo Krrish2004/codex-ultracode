@@ -1,0 +1,663 @@
+diff --git a/codex-rs/tui/src/app/sidebar_agent_status_tests.rs b/codex-rs/tui/src/app/sidebar_agent_status_tests.rs
+index efacd3c..362063f 100644
+--- a/codex-rs/tui/src/app/sidebar_agent_status_tests.rs
++++ b/codex-rs/tui/src/app/sidebar_agent_status_tests.rs
+@@ -675,7 +675,7 @@ async fn opens_agent_transcript_beside_parent_and_returns_to_chooser() -> color_
+         .lines()
+         .enumerate()
+         .find_map(|(row, line)| {
+-            let offset = line.find("/root/reviewer")?;
++            let offset = line.find("Agent reviewer · started")? + "Agent ".len();
+             Some((row as u16, line[..offset].chars().count() as u16))
+         })
+         .expect("visible subagent link");
+@@ -876,7 +876,7 @@ async fn opens_agent_transcript_beside_parent_and_returns_to_chooser() -> color_
+         .lines()
+         .enumerate()
+         .find_map(|(row, line)| {
+-            let offset = line.find("/root/reviewer/helper")?;
++            let offset = line.find("Agent reviewer/helper")? + "Agent ".len();
+             Some((row as u16, line[..offset].chars().count() as u16))
+         })
+         .expect("visible link in passive child");
+diff --git a/codex-rs/tui/src/app/snapshots/codex_tui__app__sidebar_subagents__status__tests__watch_only_subagent.snap b/codex-rs/tui/src/app/snapshots/codex_tui__app__sidebar_subagents__status__tests__watch_only_subagent.snap
+index de50d83..b066334 100644
+--- a/codex-rs/tui/src/app/snapshots/codex_tui__app__sidebar_subagents__status__tests__watch_only_subagent.snap
++++ b/codex-rs/tui/src/app/snapshots/codex_tui__app__sidebar_subagents__status__tests__watch_only_subagent.snap
+@@ -3,10 +3,10 @@ source: tui/src/app/sidebar_agent_status_tests.rs
+ expression: "crate::chatwidget::tests::helpers::normalize_agent_center_snapshot(screen.replace(&child.to_string(),\n\"[agent id]\"))"
+ ---
+                                                                                                                        │ reviewer      ×                                      +  ›
+-  >_ OpenAI Codex (v0.0.0)                                                                                             │esc close · Watch only
++  >_ OpenAI Codex (v0.180.0)                                                                                           │esc close · Watch only
+      /tmp/project                                                                                                      │
+-                                                                                                                       │  >_ OpenAI Codex (v0.0.0)
+-• Started `/root/reviewer`                                                                                             │     /
++                                                                                                                       │  >_ OpenAI Codex (v0.180.0)
++● Agent reviewer · started                                                                                             │     /
+                                                                                                                        │
+                                                                                                                        │
+                                                                                                                        │› Review result
+diff --git a/codex-rs/tui/src/bottom_pane/chat_composer.rs b/codex-rs/tui/src/bottom_pane/chat_composer.rs
+index 77aebac..ce2678a 100644
+--- a/codex-rs/tui/src/bottom_pane/chat_composer.rs
++++ b/codex-rs/tui/src/bottom_pane/chat_composer.rs
+@@ -1,3 +1,6 @@
++//! Ultracode launcher sessions highlight a standalone keyword and let Alt+W ignore it.
++//! Submission records only the routing choice in the launcher directory. The input
++//! text, attachments and paste handling stay with the normal composer state machine.
+ //! Numeric Vim prefixes stay in the textarea and keep counted operators in one undo transaction.
+ //! Explicit paste and removing the shell prefix cancel bare counts before starting their edits.
+ //! The chat composer is the bottom-pane text input state machine.
+@@ -698,6 +701,8 @@ pub(crate) struct ChatComposer {
+     effort_status_line_transition: Option<EffortStatusLineTransition>,
+     effort_observed: bool,
+     luna_reserve_active: bool,
++    ultra_runtime: Option<PathBuf>,
++    ignore_ultra_keyword: bool,
+     attachments: AttachmentState,
+     placeholder_text: String,
+     blocks_direct_input: bool,
+@@ -867,6 +872,8 @@ impl ChatComposer {
+             effort_status_line_transition: None,
+             effort_observed: false,
+             luna_reserve_active: false,
++            ultra_runtime: std::env::var_os("CODEX_ULTRA_RUNTIME").map(PathBuf::from),
++            ignore_ultra_keyword: false,
+             attachments: AttachmentState::default(),
+             placeholder_text,
+             blocks_direct_input: false,
+@@ -2042,6 +2049,22 @@ impl ChatComposer {
+     }
+ 
+     /// Handle a key event coming from the main UI.
++    fn ultra_keyword(&self) -> Option<Range<usize>> {
++        let runtime = self.ultra_runtime.as_ref()?;
++        if self.draft.is_bash_mode || !self.draft.input_enabled {
++            return None;
++        }
++        let text = self.draft.textarea.text();
++        let at = text.as_bytes().windows(9).enumerate().find_map(|(at, bytes)| {
++            let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
++            (bytes.eq_ignore_ascii_case(b"ultracode")
++                && (at == 0 || !word(&text.as_bytes()[at - 1]))
++                && !text.as_bytes().get(at + 9).is_some_and(word))
++                .then_some(at)
++        })?;
++        (!runtime.join("keyword-off").exists()).then_some(at..at + 9)
++    }
++
+     pub fn handle_key_event(&mut self, key_event: KeyEvent) -> (InputResult, bool) {
+         self.set_restricted_input_mode(/*mode*/ None);
+         if !self.draft.input_enabled {
+@@ -2052,6 +2075,13 @@ impl ChatComposer {
+             return (InputResult::None, false);
+         }
+ 
++        if key_event.code == KeyCode::Char('w')
++            && key_event.modifiers == KeyModifiers::ALT
++            && self.ultra_keyword().is_some()
++        {
++            self.ignore_ultra_keyword = !self.ignore_ultra_keyword;
++            return (InputResult::None, true);
++        }
+         let is_char = matches!(key_event.code, KeyCode::Char(_));
+         if !is_char {
+             if self.draft.skill_completion_space.is_some() && self.draft.paste_burst.is_active() {
+@@ -2085,6 +2115,19 @@ impl ChatComposer {
+         if is_char && !self.draft.paste_burst.is_active() {
+             self.draft.skill_completion_space = None;
+         }
++        if matches!(&result.0, InputResult::Submitted { .. } | InputResult::Queued { .. })
++            && let Some(runtime) = &self.ultra_runtime
++        {
++            let marker = runtime.join("ignore-keyword");
++            if self.ignore_ultra_keyword {
++                let _ = std::fs::File::create_new(marker);
++            } else {
++                let _ = std::fs::remove_file(marker);
++            }
++            self.ignore_ultra_keyword = false;
++        } else if self.draft.textarea.text().is_empty() {
++            self.ignore_ultra_keyword = false;
++        }
+         self.after_sparkle_key(before, &result.0);
+         result
+     }
+@@ -4963,6 +5006,21 @@ impl ChatComposer {
+                     .render_ref_masked(textarea_rect, buf, &mut state, mask_char);
+             } else {
+                 let mut highlights = self.plugin_at_mention_highlights();
++                if let Some(range) = self.ultra_keyword() {
++                    if !self.ignore_ultra_keyword {
++                        highlights.push((range, Style::default().fg(Color::LightMagenta)));
++                    }
++                    let hint = if self.ignore_ultra_keyword {
++                        " Ultracode keyword ignored for this prompt · alt+w to undo "
++                    } else {
++                        " Dynamic workflow requested for this turn · alt+w to ignore "
++                    };
++                    let hint = Span::from(hint).dim();
++                    let cells = hint.width() as u16;
++                    if composer_rect.width > cells && composer_rect.y < textarea_rect.y {
++                        buf.set_span(composer_rect.right() - cells, composer_rect.y, &hint, cells);
++                    }
++                }
+                 let search_highlight_style =
+                     Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD);
+                 highlights.extend(
+diff --git a/codex-rs/tui/src/chatwidget/model_popups.rs b/codex-rs/tui/src/chatwidget/model_popups.rs
+index e8b5e3c..99e414e 100644
+--- a/codex-rs/tui/src/chatwidget/model_popups.rs
++++ b/codex-rs/tui/src/chatwidget/model_popups.rs
+@@ -792,3 +792,107 @@ impl ChatWidget {
+         ))
+     }
+ }
++
++// Keep the selection and persistence semantics of /model, including Plan mode,
++// advanced effort warnings and session-only model changes. The external picker
++// can return only an index into this thread's original choices.
++impl ChatWidget {
++    pub(super) fn open_ultracode_effort(&mut self) -> std::io::Result<()> {
++        let pane = std::env::var("TMUX_PANE").map_err(std::io::Error::other)?;
++        let runtime = std::env::var("CODEX_ULTRA_RUNTIME").map_err(std::io::Error::other)?;
++        let reply = tempfile::Builder::new()
++            .prefix("picker-")
++            .tempfile_in(runtime)?;
++        let model = self.current_model().to_string();
++        let preset = self
++            .model_catalog
++            .try_list_models()
++            .ok()
++            .and_then(|models| models.into_iter().find(|m| m.model == model))
++            .ok_or_else(|| {
++                std::io::Error::other("Model list is loading. Retry /effort or open /model.")
++            })?;
++        let current = self
++            .current_reasoning_effort()
++            .unwrap_or_else(|| preset.default_reasoning_effort.clone());
++        let mut choices = preset
++            .supported_reasoning_efforts
++            .iter()
++            .map(|item| item.effort.clone())
++            .collect::<Vec<_>>();
++        if choices.is_empty() {
++            choices.push(preset.default_reasoning_effort.clone());
++        }
++        choices.sort_by_key(Self::is_advanced_reasoning_effort);
++        let levels = choices
++            .iter()
++            .map(|effort| {
++                serde_json::json!({
++                    "id": effort.to_string(), "label": Self::reasoning_effort_label(effort)
++                })
++            })
++            .collect::<Vec<_>>();
++        let picker = serde_json::json!({
++            "model": preset.display_name, "current": current.to_string(),
++            "levels": levels, "reply": reply.path()
++        });
++        let actions = choices
++            .into_iter()
++            .map(|effort| {
++                let session = self.select_session_model_action(model.clone(), Some(effort.clone()));
++                let defaults = self.model_selection_actions(model.clone(), Some(effort));
++                (session, defaults)
++            })
++            .collect::<Vec<_>>();
++        let tx = self.app_event_tx.clone();
++        let mut child = std::process::Command::new("tmux")
++            .args([
++                "display-popup",
++                "-B",
++                "-E",
++                "-t",
++                &pane,
++                "-w",
++                "100%",
++                "-h",
++                "12",
++                "-y",
++                "100%",
++                "-d",
++                "#{CODEX_ULTRA_PROJECT}",
++                "-e",
++            ])
++            .arg(format!("CODEX_ULTRA_PICKER={picker}"))
++            .args(["--", "codex-workflow", "effort"])
++            .stdin(std::process::Stdio::null())
++            .stdout(std::process::Stdio::null())
++            .stderr(std::process::Stdio::null())
++            .spawn()?;
++        std::thread::spawn(move || {
++            if !child.wait().is_ok_and(|status| status.success()) {
++                return;
++            }
++            let Ok(value) = std::fs::read_to_string(reply.path()) else {
++                return;
++            };
++            let Some((scope, index)) = value.trim().split_once(':') else {
++                return;
++            };
++            let Some((session, defaults)) =
++                index.parse::<usize>().ok().and_then(|i| actions.get(i))
++            else {
++                return;
++            };
++            match scope {
++                "session" => session(&tx),
++                "default" => {
++                    for action in defaults {
++                        action(&tx);
++                    }
++                }
++                _ => {}
++            }
++        });
++        Ok(())
++    }
++}
+diff --git a/codex-rs/tui/src/chatwidget/slash_dispatch.rs b/codex-rs/tui/src/chatwidget/slash_dispatch.rs
+index 37b7a6b..55d420b 100644
+--- a/codex-rs/tui/src/chatwidget/slash_dispatch.rs
++++ b/codex-rs/tui/src/chatwidget/slash_dispatch.rs
+@@ -581,6 +581,16 @@ impl ChatWidget {
+                     // Not supported; on non-Windows this command should never be reachable.
+                 }
+             }
++            SlashCommand::Effort => {
++                if let Err(err) = self.open_ultracode_effort() {
++                    self.add_error_message(format!("Could not open /effort: {err}"));
++                }
++            }
++            SlashCommand::Workflows => {
++                if let Err(err) = open_ultracode_panel() {
++                    self.add_error_message(format!("Could not open /{}: {err}", cmd.command()));
++                }
++            }
+             SlashCommand::Experimental => {
+                 self.open_experimental_popup();
+             }
+@@ -1511,6 +1521,8 @@ impl ChatWidget {
+             | SlashCommand::MultiAgents
+             | SlashCommand::Permissions
+             | SlashCommand::ElevateSandbox
++            | SlashCommand::Effort
++            | SlashCommand::Workflows
+             | SlashCommand::Experimental
+             | SlashCommand::AutoReview
+             | SlashCommand::Memories
+@@ -1559,3 +1571,25 @@ impl ChatWidget {
+         false
+     }
+ }
++
++// Completion-menu dispatch has no literal slash line for tmux to intercept.
++// Use the launcher's existing local panels, never submit a model prompt.
++fn open_ultracode_panel() -> std::io::Result<()> {
++    let pane = std::env::var("TMUX_PANE").map_err(std::io::Error::other)?;
++    let mut panel = std::process::Command::new("tmux");
++    panel.args([
++        "run-shell",
++        "-t",
++        &pane,
++        r##"/bin/bash "$CODEX_ULTRA_RUNTIME/dock" "#{window_id}""##,
++    ]);
++    let mut child = panel
++        .stdin(std::process::Stdio::null())
++        .stdout(std::process::Stdio::null())
++        .stderr(std::process::Stdio::null())
++        .spawn()?;
++    std::thread::spawn(move || {
++        let _ = child.wait();
++    });
++    Ok(())
++}
+diff --git a/codex-rs/tui/src/chatwidget/snapshots/codex_tui__chatwidget__tests__app_server_sub_agent_activity_renders_once.snap b/codex-rs/tui/src/chatwidget/snapshots/codex_tui__chatwidget__tests__app_server_sub_agent_activity_renders_once.snap
+index f364105..be15603 100644
+--- a/codex-rs/tui/src/chatwidget/snapshots/codex_tui__chatwidget__tests__app_server_sub_agent_activity_renders_once.snap
++++ b/codex-rs/tui/src/chatwidget/snapshots/codex_tui__chatwidget__tests__app_server_sub_agent_activity_renders_once.snap
+@@ -2,4 +2,4 @@
+ source: tui/src/chatwidget/tests/app_server.rs
+ expression: rendered
+ ---
+-• Completed `/root/researcher`
++✓ Agent researcher · completed
+diff --git a/codex-rs/tui/src/chatwidget/tests/subagent_activity_tests.rs b/codex-rs/tui/src/chatwidget/tests/subagent_activity_tests.rs
+index 4867f67..9b6925a 100644
+--- a/codex-rs/tui/src/chatwidget/tests/subagent_activity_tests.rs
++++ b/codex-rs/tui/src/chatwidget/tests/subagent_activity_tests.rs
+@@ -5,7 +5,7 @@ use pretty_assertions::assert_eq;
+ 
+ const PREFIX: &str = "The top is PR #42.\n\n";
+ const SUFFIX: &str = "Branch: feature/rollout.";
+-const ACTIVITY: &str = "• Completed `/root/stack_tip`\n";
++const ACTIVITY: &str = "✓ Agent stack_tip · completed\n";
+ 
+ #[derive(Debug, PartialEq, Eq)]
+ enum FinalizedEvent {
+@@ -126,7 +126,7 @@ async fn subagent_completion_preserves_stream_and_authoritative_answer() {
+ 
+               Branch: feature/rollout.
+ 
+-            • Completed `/root/stack_tip`
++            ✓ Agent stack_tip · completed
+             ");
+         }
+     }
+diff --git a/codex-rs/tui/src/history_cell/mcp.rs b/codex-rs/tui/src/history_cell/mcp.rs
+index e6dd371..3906aeb 100644
+--- a/codex-rs/tui/src/history_cell/mcp.rs
++++ b/codex-rs/tui/src/history_cell/mcp.rs
+@@ -14,6 +14,9 @@ use codex_utils_cli::sanitize_terminal_text;
+ #[path = "mcp_result.rs"]
+ mod result;
+ 
++#[path = "workflow_card.rs"]
++mod workflow_card;
++
+ #[path = "mcp_preview.rs"]
+ mod preview;
+ 
+@@ -382,6 +385,12 @@ impl McpToolCallCell {
+ 
+ impl HistoryCell for McpToolCallCell {
+     fn tool_call_labels(&self) -> Vec<String> {
++        // A workflow is already a summary. Keep it visible when ordinary tool rows fold.
++        if self.invocation.server == "codex-workflow"
++            && matches!(self.invocation.tool.as_str(), "ask" | "run_workflow" | "workflow_status")
++        {
++            return Vec::new();
++        }
+         let verb = match self.success() {
+             Some(true) => "Called",
+             Some(false) => "Failed",
+@@ -400,7 +409,8 @@ impl HistoryCell for McpToolCallCell {
+     }
+ 
+     fn compact_hyperlink_lines(&self, width: u16) -> Vec<HyperlinkLine> {
+-        self.compact_mcp_lines(width)
++        self.workflow_card(width)
++            .unwrap_or_else(|| self.compact_mcp_lines(width))
+     }
+ 
+     fn display_lines(&self, width: u16) -> Vec<Line<'static>> {
+@@ -412,7 +422,8 @@ impl HistoryCell for McpToolCallCell {
+     }
+ 
+     fn display_hyperlink_lines(&self, width: u16) -> Vec<HyperlinkLine> {
+-        self.render_hyperlink_lines(width, McpToolCallRenderMode::Display)
++        self.workflow_card(width)
++            .unwrap_or_else(|| self.render_hyperlink_lines(width, McpToolCallRenderMode::Display))
+     }
+ 
+     fn transcript_hyperlink_lines(&self, width: u16) -> Vec<HyperlinkLine> {
+diff --git a/codex-rs/tui/src/history_cell/mcp_tests.rs b/codex-rs/tui/src/history_cell/mcp_tests.rs
+index 077a207..821887f 100644
+--- a/codex-rs/tui/src/history_cell/mcp_tests.rs
++++ b/codex-rs/tui/src/history_cell/mcp_tests.rs
+@@ -686,3 +686,25 @@ fn mcp_result_preview_preserves_source_text_and_excludes_tree_gutters() {
+         );
+     }
+ }
++
++#[test]
++fn ultracode_workflow_card_keeps_full_transcript_and_does_not_fold() {
++    let mut cell = new_active_mcp_tool_call(
++        "status".into(),
++        McpInvocation {
++            environment_id: None,
++            server: "codex-workflow".into(),
++            tool: "workflow_status".into(),
++            arguments: Some(json!({"runId":"wf_demo"})),
++        },
++        false,
++    );
++    let payload = json!({"name":"docs-demo","state":"completed","agents":4,"durationMs":17000,
++        "usage":{"input":350000,"output":4900},"result":"full answer retained"});
++    cell.complete(Duration::ZERO, Ok(result(vec![json!({"type":"text","text":payload.to_string()})])));
++    let lines = cell.display_lines(120);
++    assert!(lines[0].to_string().contains("Workflow (docs-demo)"));
++    assert!(lines[1].to_string().contains("17s · 4 agents · 354.9k tokens"));
++    assert!(cell.tool_call_labels().is_empty());
++    assert!(cell.transcript_lines(180).iter().any(|line| line.to_string().contains("full answer retained")));
++}
+diff --git a/codex-rs/tui/src/history_cell/workflow_card.rs b/codex-rs/tui/src/history_cell/workflow_card.rs
+new file mode 100644
+index 0000000..5dcae33
+--- /dev/null
++++ b/codex-rs/tui/src/history_cell/workflow_card.rs
+@@ -0,0 +1,109 @@
++//! Short workflow summaries in chat. Full tool inputs and output remain in the transcript.
++use super::McpToolCallCell;
++use crate::line_truncation::truncate_line_with_ellipsis_if_overflow;
++use crate::terminal_hyperlinks::HyperlinkLine;
++use codex_utils_cli::sanitize_terminal_text;
++use ratatui::style::Stylize;
++use ratatui::text::Line;
++use serde_json::Value;
++
++fn plain(value: &str) -> String {
++    let bounded = &value[..value.floor_char_boundary(1024)];
++    sanitize_terminal_text(bounded.into())
++        .split_whitespace()
++        .collect::<Vec<_>>()
++        .join(" ")
++}
++
++impl McpToolCallCell {
++    pub(super) fn workflow_card(&self, width: u16) -> Option<Vec<HyperlinkLine>> {
++        let call = &self.invocation;
++        if call.server != "codex-workflow"
++            || !matches!(
++                call.tool.as_str(),
++                "ask" | "run_workflow" | "workflow_status"
++            )
++        {
++            return None;
++        }
++        let args = call.arguments.as_ref()?;
++        let result: Value = match &self.result {
++            Some(Ok(data)) if !data.is_error => {
++                let raw = data.content.first()?.render_full();
++                if raw.len() > 128 * 1024 {
++                    return None;
++                }
++                serde_json::from_str(raw).ok()?
++            }
++            Some(_) => return None,
++            None => Value::Null,
++        };
++        let name = args
++            .get("task")
++            .or_else(|| args.get("name"))
++            .or_else(|| result.get("name"))
++            .or_else(|| args.get("runId"))
++            .and_then(Value::as_str)
++            .or_else(|| (call.tool == "run_workflow").then_some("Inline script"))?;
++        let state = if self.result.is_none() {
++            "starting"
++        } else {
++            result.get("state")?.as_str()?
++        };
++        let failed = result
++            .get("failures")
++            .and_then(Value::as_array)
++            .map_or(0, Vec::len);
++        let marker = match state {
++            "completed" if failed == 0 => "● ".green(),
++            "failed" | "interrupted" | "cancelled" | "completed" => "● ".yellow(),
++            _ => "● ".cyan(),
++        };
++        let mut parts = vec![plain(state)];
++        if let Some(duration) = result.get("durationMs").and_then(Value::as_u64) {
++            parts.push(format!("{}s", duration / 1000));
++        }
++        if let Some(count) = result.get("agents").and_then(Value::as_u64) {
++            parts.push(format!("{count} agents"));
++        }
++        if failed > 0 {
++            parts.push(format!("{failed} failed"));
++        }
++        if let Some(usage) = result.get("usage") {
++            let n = usage
++                .get("input")
++                .and_then(Value::as_u64)
++                .unwrap_or_default()
++                .saturating_add(
++                    usage
++                        .get("output")
++                        .and_then(Value::as_u64)
++                        .unwrap_or_default(),
++                );
++            if n >= 1000 {
++                parts.push(format!("{:.1}k tokens", n as f64 / 1000.0));
++            } else if n > 0 {
++                parts.push(format!("{n} tokens"));
++            }
++        }
++        if let Some(id) = result.get("runId").and_then(Value::as_str) {
++            parts.push(plain(id));
++        }
++        let lines = [
++            Line::from(vec![
++                marker,
++                "Workflow".bold(),
++                format!(" ({})", plain(name)).into(),
++            ]),
++            Line::from(vec!["  └ ".dim(), parts.join(" · ").dim()]),
++        ];
++        Some(
++            lines
++                .into_iter()
++                .map(|line| {
++                    truncate_line_with_ellipsis_if_overflow(line, usize::from(width)).into()
++                })
++                .collect(),
++        )
++    }
++}
+diff --git a/codex-rs/tui/src/multi_agents.rs b/codex-rs/tui/src/multi_agents.rs
+index 3ae73e2..f030ca6 100644
+--- a/codex-rs/tui/src/multi_agents.rs
++++ b/codex-rs/tui/src/multi_agents.rs
+@@ -348,23 +348,36 @@ pub(crate) fn sub_agent_activity_history_cell(
+         kind,
+         agent_path,
+         agent_thread_id,
++        model,
++        reasoning_effort,
+         ..
+     } = item
+     else {
+         return None;
+     };
+-    let prefix = match kind {
+-        SubAgentActivityKind::Started => "Started",
+-        SubAgentActivityKind::Interacted => "Interacted with",
+-        SubAgentActivityKind::Interrupted => "Interrupted",
+-        SubAgentActivityKind::Completed => "Completed",
++    let (mark, state) = match kind {
++        SubAgentActivityKind::Started => ("● ".cyan(), "started"),
++        SubAgentActivityKind::Interacted => ("↳ ".dim(), "updated"),
++        SubAgentActivityKind::Interrupted => ("! ".yellow(), "interrupted"),
++        SubAgentActivityKind::Completed => ("✓ ".green(), "completed"),
+     };
+-    let mut title = title_text(format!("{prefix} "));
++    let mut title: HyperlinkLine = Line::from(vec![mark, "Agent ".bold()]).into();
+     push_agent_label(
+         &mut title,
+-        format!("`{agent_path}`").fg(accent_color()),
++        agent_path
++            .strip_prefix("/root/")
++            .unwrap_or(agent_path)
++            .to_owned()
++            .fg(accent_color()),
+         parse_thread_id(agent_thread_id),
+     );
++    title.line.push_span(format!(" · {state}").dim());
++    if let Some(model) = model {
++        title.line.push_span(format!(" · {model}").magenta());
++    }
++    if let Some(effort) = reasoning_effort {
++        title.line.push_span(format!(" · {effort}").dim());
++    }
+     Some(collab_event(title, Vec::new()))
+ }
+ 
+diff --git a/codex-rs/tui/src/slash_command.rs b/codex-rs/tui/src/slash_command.rs
+index 9e5a83f..8678558 100644
+--- a/codex-rs/tui/src/slash_command.rs
++++ b/codex-rs/tui/src/slash_command.rs
+@@ -13,6 +13,8 @@ pub enum SlashCommand {
+     // DO NOT ALPHA-SORT! Enum order is presentation order in the popup, so
+     // more frequently used commands should be listed first.
+     Model,
++    Effort,
++    Workflows,
+     Presets,
+     Daybreak,
+     Ide,
+@@ -155,6 +157,8 @@ impl SlashCommand {
+             SlashCommand::Keymap => "remap TUI shortcuts",
+             SlashCommand::Vim => "toggle Vim mode for the composer",
+             SlashCommand::ElevateSandbox => "set up elevated agent sandbox",
++            SlashCommand::Effort => "adjust workflow effort and toggle Ultracode",
++            SlashCommand::Workflows => "inspect dynamic workflows and their agents",
+             SlashCommand::Experimental => "toggle experimental features",
+             SlashCommand::AutoReview => "approve one retry of a recent auto-review denial",
+             SlashCommand::Memories => "configure memory use and generation",
+@@ -296,6 +300,8 @@ impl SlashCommand {
+             | SlashCommand::Permissions
+             | SlashCommand::Keymap
+             | SlashCommand::Vim
++            | SlashCommand::Effort
++            | SlashCommand::Workflows
+             | SlashCommand::Experimental
+             | SlashCommand::Memories
+             | SlashCommand::Copy
+@@ -340,6 +346,10 @@ impl SlashCommand {
+ 
+     fn is_visible(self) -> bool {
+         match self {
++            SlashCommand::Effort | SlashCommand::Workflows => {
++                std::env::var_os("CODEX_ULTRA_RUNTIME").is_some()
++                    && std::env::var_os("TMUX_PANE").is_some()
++            }
+             SlashCommand::Copy => !cfg!(target_os = "android"),
+             SlashCommand::App => cfg!(any(target_os = "macos", target_os = "windows")),
+             SlashCommand::Voice => true,
+diff --git a/codex-rs/tui/src/thread_transcript/other_items_tests.rs b/codex-rs/tui/src/thread_transcript/other_items_tests.rs
+index 3faa7d4..5363e33 100644
+--- a/codex-rs/tui/src/thread_transcript/other_items_tests.rs
++++ b/codex-rs/tui/src/thread_transcript/other_items_tests.rs
+@@ -191,7 +191,7 @@ fn tool_and_notice_projection_uses_normal_transcript_presentation() {
+     • Generated Image:
+       └ A diagram of the history pages
+     • Image generation · in_progress
+-    • Completed `/root/reviewer`
++    ✓ Agent reviewer · completed
+     << Code review finished: No findings >>
+     • Context compacted
+     ");
+diff --git a/codex-rs/tui/src/transcript_view/snapshots/codex_tui__transcript_view__input__tests__agent_activity_underlines_the_full_wrapped_label.snap b/codex-rs/tui/src/transcript_view/snapshots/codex_tui__transcript_view__input__tests__agent_activity_underlines_the_full_wrapped_label.snap
+index 6227bc0..5706374 100644
+--- a/codex-rs/tui/src/transcript_view/snapshots/codex_tui__transcript_view__input__tests__agent_activity_underlines_the_full_wrapped_label.snap
++++ b/codex-rs/tui/src/transcript_view/snapshots/codex_tui__transcript_view__input__tests__agent_activity_underlines_the_full_wrapped_label.snap
+@@ -2,11 +2,9 @@
+ source: tui/src/transcript_view/input_tests.rs
+ expression: picture
+ ---
+-• Started `/root/
+-          ^^^^^^^
+-reviewer/
+-^^^^^^^^^
++● Agent reviewer/
++        ^^^^^^^^^
+ verify_the_sidebar_lay
+ ^^^^^^^^^^^^^^^^^^^^^^
+-out`
+-^^^^
++out · started
++^^^

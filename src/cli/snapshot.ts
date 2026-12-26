@@ -20,14 +20,22 @@ export interface Snapshot {
 }
 
 function updateCall(previous: AgentCall | undefined, event: WorkflowProgressAgent, index: number): AgentCall {
+  const at = event.observedAt;
+  const startedAt = previous?.startedAt ?? (event.state === "started" ? at : undefined);
+  const model = event.model ?? event.options?.model;
+  const effort = event.effort ?? event.options?.effort;
   return {
     ...previous,
+    ...(startedAt !== undefined && { startedAt }),
+    ...(startedAt !== undefined && at !== undefined && event.state !== "started" &&
+        { durationMs: Math.max(0, at - startedAt) }),
     index, key: event.key ?? previous?.key ?? `agent-${index}`,
     label: event.label, state: event.state,
     ...(event.phase && { phase: event.phase }),
     ...(event.backend && { backend: event.backend }),
     ...(event.sessionId && { sessionId: event.sessionId }),
-    ...(event.options?.model && { model: event.options.model }),
+    ...(model && { model }),
+    ...(effort && { effort }),
     ...(event.prompt !== undefined && { prompt: event.prompt }),
     ...(event.error !== undefined && { error: event.error }),
     ...(event.usage && { usage: event.usage }),
@@ -174,6 +182,7 @@ async function history(record: RunRecord, directory: string): Promise<Snapshot> 
       ...(entry?.backend && { backend: entry.backend }),
       ...(entry?.sessionId && { sessionId: entry.sessionId }),
       ...(entry?.options.model && { model: entry.options.model }),
+      ...(entry?.options.effort && { effort: entry.options.effort }),
       ...(entry && { prompt: entry.prompt, result: entry.result }),
       ...(resultOverride && { result: resultOverride.value }),
       ...call,

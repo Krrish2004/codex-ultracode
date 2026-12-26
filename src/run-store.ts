@@ -1,6 +1,7 @@
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import type { AgentSettings } from "./agent-settings.js";
 import { atomicWriteFile } from "./atomic-file.js";
 import { FileWorkflowJournal } from "./journal.js";
 import { journalDir } from "./paths.js";
@@ -22,10 +23,14 @@ export interface RunnerConfig {
   configHash?: string;
   /** Run-level default provider name (`--provider`) selected from the config. */
   defaultProvider?: string;
+  /** Snapshot of the operator overrides in effect when the run started. */
+  agentSettings?: AgentSettings;
 }
 
 /** Per-invocation identity. Multiple invocations can share a journal key. */
 export interface AgentCall {
+  startedAt?: number;
+  durationMs?: number;
   index: number;
   key: string;
   label: string;
@@ -34,6 +39,7 @@ export interface AgentCall {
   backend?: string;
   sessionId?: string;
   model?: string;
+  effort?: string;
   error?: string;
   usage?: AgentUsage;
   /** Only needed when there is no successful journal entry. */

@@ -70,74 +70,124 @@ test("the launcher preserves developer instructions from the active config and C
   }
 });
 
-test("isolated Codex session passes literal args, opens F6 overlay, and toggles per project", {
+test("isolated Codex session preserves literal args and opens effort and workflows in the launch project", {
   skip: !ptyAvailable, timeout: 20_000,
 }, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "workflow-launch-"));
   const project = path.join(dir, "sample repo's #1");
+  const functionKeys = "\x1bOR\x1bOS\x1b[15~\x1b[17~\x1b[18~\x1b[21~";
   await mkdir(project);
   const writeTool = async (name: string, body: string) =>
     writeFile(path.join(dir, name), "#!/bin/bash\nset -eu\n" + body, { mode: 0o700 });
   await writeTool("codex", `
     printf '%s\\0' "$PWD" "$CODEX_ULTRA_SESSION" "$@" > "$TEST_DIR/argv"
     printf '%s' "$TMUX" > "$TEST_DIR/tmux"
+    echo "WAITING-FOR-KEYS"
+    IFS= read -rsN ${functionKeys.length} keys
+    printf '%s' "$keys" > "$TEST_DIR/keys"
     echo "CODEX-STUB"
-    read -r line
-    exit 13
+    while IFS= read -erp '› ' line; do
+      if [[ $line == quit ]]; then exit 13; fi
+    done
   `);
   await writeTool("codex-workflow", `
     case "$1" in
-      tui) printf '%s' "$PWD" > "$TEST_DIR/overlay"; echo 'FAKE OVERLAY'; read -r line ;;
-      ultracode)
-        case "$2" in
-          status) if [[ -f "$TEST_DIR/on" ]]; then echo ON; else echo OFF; fi ;;
-          toggle) printf '%s' "$PWD" > "$TEST_DIR/on" ;;
-        esac ;;
+      effort)
+        printf '%s\\0' "$PWD" "$(stty size)" > "$TEST_DIR/effort"
+        printf '{}' > "$CODEX_ULTRA_RUNTIME/session-agent-settings.json"
+        touch "$CODEX_ULTRA_RUNTIME/ignore-keyword" "$CODEX_ULTRA_RUNTIME/keyword-off"
+        echo 'FAKE EFFORT'
+        read -r line ;;
+      tui) printf '%s\\0' "$PWD" "$@" > "$TEST_DIR/dock"; echo 'FAKE DOCK'; read -rsn 1 key ;;
+      ultracode) echo OFF ;;
     esac
   `);
   const child = spawn("script", ["-qefc",
-    'stty rows 26 cols 100; exec "$LAUNCHER" -C "$PROJECT" "$PROMPT" ";"', "/dev/null"], {
+    'stty rows 24 cols 100; exec "$LAUNCHER" -C "$PROJECT" "$PROMPT" ";"', "/dev/null"], {
     cwd: dir,
     env: {
       ...process.env, PATH: `${dir}:${process.env.PATH}`, TEST_DIR: dir, CODEX_HOME: dir, LAUNCHER: launcher, PROJECT: project,
-      PROMPT: "a 'literal' $(touch injected) prompt", TERM: "xterm-256color", SHELL: "/bin/bash",
+      PROMPT: "a 'literal' $(touch injected) prompt", INPUTRC: "/dev/null", TERM: "xterm-256color", SHELL: "/bin/bash",
     },
   });
   const closed = once(child, "close");
   let output = "";
   child.stdout.on("data", (chunk) => { output += String(chunk); });
   child.stderr.on("data", (chunk) => { output += String(chunk); });
-  async function waitFor(text: string): Promise<void> {
+  let socket: string | undefined;
+  function tmux(...args: string[]): string {
+    const result = spawnSync("tmux", ["-S", socket!, ...args], { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  }
+  const active = () => tmux("display-message", "-p", "#{pane_id} #{window_zoomed_flag}");
+  const paneIds = () => tmux("list-panes", "-F", "#{pane_id}").split("\n");
+  async function waitUntil(condition: () => boolean, failure: string): Promise<void> {
     for (let i = 0; i < 150; i++) {
-      if (output.includes(text)) return;
+      if (condition()) return;
       if (child.exitCode !== null) break;
       await delay(30);
     }
-    assert.fail(`Missing ${text}: ${JSON.stringify(output.slice(-500))}`);
+    assert.fail(`${failure}: ${JSON.stringify(output.slice(-500))}`);
+  }
+  async function waitFor(text: string): Promise<void> {
+    await waitUntil(() => output.includes(text), `Missing ${text}`);
   }
   try {
+    await waitFor("WAITING-FOR-KEYS");
+    child.stdin.write(functionKeys);
     await waitFor("CODEX-STUB");
-    await waitFor("OFF");
+    assert.equal(await readFile(path.join(dir, "keys"), "utf8"), functionKeys);
     const argv = (await readFile(path.join(dir, "argv"), "utf8")).split("\0");
     assert.deepEqual(argv.slice(0, 2), [dir, "1"]);
     assert.deepEqual(argv.slice(-5), ["-C", project, "a 'literal' $(touch injected) prompt", ";", ""]);
     await assert.rejects(readFile(path.join(dir, "injected")), { code: "ENOENT" });
-    const socket = (await readFile(path.join(dir, "tmux"), "utf8")).split(",")[0]!;
+    socket = (await readFile(path.join(dir, "tmux"), "utf8")).split(",")[0]!;
     assert.ok(socket.startsWith("/"));
-    child.stdin.write("\x1b[17~");
-    await waitFor("FAKE OVERLAY");
-    assert.equal(await readFile(path.join(dir, "overlay"), "utf8"), project);
+    assert.equal(tmux("show-options", "-gv", "status"), "off");
+    const [main] = paneIds();
+    async function submitAlias(alias: string): Promise<void> {
+      child.stdin.write(alias);
+      await waitUntil(() => tmux("capture-pane", "-pt", main!).endsWith(`› ${alias}`), `Missing ${alias}`);
+      child.stdin.write("\r");
+    }
+    await submitAlias("/effort");
+    await waitFor("FAKE EFFORT");
+    assert.deepEqual((await readFile(path.join(dir, "effort"), "utf8")).split("\0"), [project, "12 100", ""]);
+    // The popup starts at row 13 of the 24-row terminal with the status bar off.
+    assert.match(output, /\x1b\[13;1HFAKE EFFORT/);
+    assert.deepEqual(paneIds(), [main]);
     output = "";
     child.stdin.write("\r");
     await waitFor("CODEX-STUB");
-    output = "";
-    child.stdin.write("\x1b[18~");
-    await waitFor("ON");
-    assert.equal(await readFile(path.join(dir, "on"), "utf8"), project);
+
+    await submitAlias("/workflows");
+    await waitFor("FAKE DOCK");
+    assert.deepEqual((await readFile(path.join(dir, "dock"), "utf8")).split("\0"), [project, "tui", "--fullscreen", ""]);
+    assert.match(tmux("capture-pane", "-pt", main!), /CODEX-STUB/);
+    const dock = paneIds().find(id => id !== main)!;
+    const [width, height, top] = tmux("display-message", "-pt", dock, "#{pane_width} #{pane_height} #{pane_top}").split(" ").map(Number);
+    assert.equal(width, 100);
+    assert.ok(height! >= 9 && top! >= 9);
+    assert.equal(active(), `${dock} 0`);
+
+    child.stdin.write("\x1b");
+    await waitUntil(() => paneIds().length === 1, "Escape did not close the dock");
+    assert.equal(active(), `${main} 0`);
+
+    tmux("resize-window", "-y", "10");
+    await submitAlias("/workflows");
+    await waitUntil(() => active().endsWith(" 1"), "/workflows did not use the short-terminal layout");
+    assert.notEqual(active().split(" ")[0], main);
+    child.stdin.write("\x1b");
+    await waitUntil(() => paneIds().length === 1, "Dock did not close after exiting its TUI");
+    assert.equal(active(), `${main} 0`);
     child.stdin.end("quit\r");
     assert.equal((await closed)[0], 13);
-    await assert.rejects(readFile(socket), { code: "ENOENT" });
+    await assert.rejects(readFile(path.join(path.dirname(socket), "session-agent-settings.json")), { code: "ENOENT" });
+    await assert.rejects(readFile(path.dirname(socket)), { code: "ENOENT" });
   } finally {
+    if (socket) spawnSync("tmux", ["-S", socket, "kill-server"]);
     if (child.exitCode === null) child.kill("SIGTERM");
     await rm(dir, { recursive: true, force: true });
   }

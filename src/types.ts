@@ -1,3 +1,4 @@
+import { EFFORTS, type AgentChoice, type AgentSettings } from "./agent-settings.js";
 import type { AgentControls } from "./cli/control.js";
 
 export interface WorkflowMetaPhase {
@@ -33,7 +34,7 @@ export interface JsonSchema {
   [key: string]: unknown;
 }
 
-export const EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export const EFFORT_LEVELS = ["minimal", ...EFFORTS] as const;
 export type SandboxLevel = "read-only" | "workspace-write" | "danger-full-access";
 
 /** Per-agent limits. They can only narrow what the provider already allows. */
@@ -119,6 +120,8 @@ export interface WorkflowAgentCall {
   phase?: string;
   runId: string;
   cacheKey: string;
+  /** Operator-selected model, distinct from a portable workflow routing hint. */
+  modelOverride?: string;
   /** Resolved text of `options.context`. */
   sharedContext?: string;
   /** Session that already holds the shared context. */
@@ -158,7 +161,12 @@ export interface AgentFailure {
   error: string;
 }
 
-export interface WorkflowAgentRunner {
+interface AgentRouting {
+  /** Resolve settings without opening a session. Cached calls use their recorded options instead. */
+  resolveOptions?(options: WorkflowAgentOptions, choice: AgentChoice): WorkflowAgentOptions;
+}
+
+export interface WorkflowAgentRunner extends AgentRouting {
   run(call: WorkflowAgentCall, signal?: AbortSignal, onMeta?: (meta: WorkflowAgentMeta) => void): Promise<unknown>;
   /** This backend sends `responding`, so calls sharing a context can wait for the first one to warm the cache. */
   readonly reportsResponding?: boolean;
@@ -174,7 +182,9 @@ export interface WorkflowAgentRunner {
  * cache check), so a thrown error (unknown provider, ambiguous model) hard-fails the run rather than
  * becoming a retryable `null`. A plain runner is accepted anywhere this is, and wrapped as `() => runner`.
  */
-export type WorkflowRunnerResolver = (options: WorkflowAgentOptions) => WorkflowAgentRunner;
+export interface WorkflowRunnerResolver extends AgentRouting {
+  (options: WorkflowAgentOptions): WorkflowAgentRunner;
+}
 
 /** A reference to another workflow, as accepted by the in-script `workflow()` primitive. */
 export type WorkflowRef = string | { scriptPath: string };
@@ -189,8 +199,11 @@ export interface WorkflowBudget {
 }
 
 export interface WorkflowProgressAgent {
+  observedAt?: number;
   type: "agent";
   backend?: string;
+  model?: string;
+  effort?: string;
   label: string;
   phase?: string;
   state: "started" | "completed" | "cached" | "failed" | "skipped";
@@ -221,6 +234,7 @@ export interface WorkflowProgressLog {
 export type WorkflowProgressEvent = WorkflowProgressAgent | WorkflowProgressPhase | WorkflowProgressLog;
 
 export interface WorkflowRunOptions {
+  agentSettings?: AgentSettings;
   args?: unknown;
   cwd?: string;
   /** A single runner, or a per-agent {@link WorkflowRunnerResolver} for provider/model routing. */

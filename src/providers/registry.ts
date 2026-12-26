@@ -1,5 +1,6 @@
+import { resolveBackendOptions } from "./options.js";
 import { WorkflowInputError } from "../errors.js";
-import type { WorkflowAgentRunner, WorkflowRunnerResolver } from "../types.js";
+import type { WorkflowAgentOptions, WorkflowAgentRunner, WorkflowRunnerResolver } from "../types.js";
 import { buildModelIndex, resolveProviderName, type ProviderDef, type ProvidersConfig } from "./config.js";
 
 /**
@@ -56,14 +57,14 @@ export function buildRunnerResolver(
   // Validate the run-level default once, before any agent runs, so a typo fails fast and clearly.
   if (options.defaultProvider) resolveProviderName(config, options.defaultProvider, source);
 
-  return (agentOptions) => {
+  const route = (agentOptions: WorkflowAgentOptions) => {
     const provider = agentOptions.provider?.trim();
     const model = agentOptions.model?.trim();
 
     // 1. Explicit provider; an explicit model overrides the provider's default model.
     if (provider) {
       const name = resolveProviderName(config, provider, source);
-      return runnerFor(name, model || defOf(name).model);
+      return { name, model: model || defOf(name).model };
     }
 
     // 2. Route by model when it maps to a provider; the requested model is sent to the backend.
@@ -83,7 +84,7 @@ export function buildRunnerResolver(
             `model "${model}" is served by multiple providers (${candidates.join(", ")}); set agent({provider}) to disambiguate`,
           );
         }
-        return runnerFor(name, model);
+        return { name, model };
       }
       // No match: fall through — an unrecognized model is ignored (Claude-workflow portability).
     }
@@ -91,11 +92,11 @@ export function buildRunnerResolver(
     // 3. Run-level default (CLI --provider), then config.default. The (unmatched) model is ignored here.
     if (options.defaultProvider) {
       const name = resolveProviderName(config, options.defaultProvider, source);
-      return runnerFor(name, defOf(name).model);
+      return { name, model: defOf(name).model };
     }
     if (config.default) {
       const name = resolveProviderName(config, config.default, source);
-      return runnerFor(name, defOf(name).model);
+      return { name, model: defOf(name).model };
     }
 
     // 4. Nothing resolved — the agent named neither a provider nor a routing model, and no default exists.
@@ -103,4 +104,16 @@ export function buildRunnerResolver(
       `agent did not resolve to a provider: set agent({provider}) / agent({model}), pass --provider, or add a \`default\` to ${source}`,
     );
   };
+
+  const resolve: WorkflowRunnerResolver = (agentOptions) => {
+    const { name, model } = route(agentOptions);
+    return runnerFor(name, model);
+  };
+  resolve.resolveOptions = (agentOptions, choice) => {
+    // Select the provider first. Changing models must never change an agent's permissions.
+    const { name, model } = route(agentOptions);
+    const def = defOf(name);
+    return resolveBackendOptions({ ...agentOptions, provider: name }, def.backend, model, def.reasoning ?? def.thinking, choice);
+  };
+  return resolve;
 }

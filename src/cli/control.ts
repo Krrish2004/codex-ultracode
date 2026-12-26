@@ -7,6 +7,15 @@ import { WorkflowAbortError } from "../errors.js";
 
 export type ControlAction = "pause" | "continue" | "cancel" | "status";
 export type ControlState = "running" | "paused" | "cancelling";
+interface RunMetrics {
+  finished: number;
+  agents: number;
+  tokens: number;
+}
+interface RunOverview {
+  state: ControlState;
+  metrics?: RunMetrics;
+}
 export type AgentAction = "stop" | "restart";
 type AgentActionStatus = "ok" | "inactive" | "restart-limit";
 type InterruptAttempt = (action: AgentAction) => AgentActionStatus;
@@ -90,11 +99,11 @@ async function socketPath(dataDir: string, runId: string, create: boolean): Prom
 }
 
 // One short message per direction, delimited by the sender closing its write half.
-function receive(socket: Socket, complete: (message: string) => void): void {
+function receive(socket: Socket, complete: (message: string) => void, maxBytes = MAX_MESSAGE_BYTES): void {
   let text = "";
   socket.setTimeout(TIMEOUT_MS, () => socket.destroy(new Error("Workflow control timed out")));
   socket.on("data", (chunk: Buffer) => {
-    if (text.length + chunk.length > MAX_MESSAGE_BYTES) {
+    if (text.length + chunk.length > maxBytes) {
       socket.destroy(new Error("Invalid workflow control message"));
       return;
     }
@@ -103,22 +112,40 @@ function receive(socket: Socket, complete: (message: string) => void): void {
   socket.once("end", () => complete(text));
 }
 
-function exchange(endpoint: string, message: string): Promise<string> {
+function exchange(endpoint: string, message: string, maxReplyBytes?: number): Promise<string> {
   return new Promise((resolve, reject) => {
     const socket = createConnection(endpoint, () => socket.end(message));
     socket.once("error", reject);
-    receive(socket, resolve);
+    receive(socket, resolve, maxReplyBytes);
   });
+}
+
+function isControlState(state: unknown): state is ControlState {
+  return state === "running" || state === "paused" || state === "cancelling";
 }
 
 async function request(endpoint: string, action: ControlAction): Promise<ControlState> {
   const state = await exchange(endpoint, action);
-  if (state === "running" || state === "paused" || state === "cancelling") return state;
+  if (isControlState(state)) return state;
   throw new Error("Invalid workflow control response");
 }
 
 export async function controlRun(dataDir: string, runId: string, action: ControlAction): Promise<ControlState> {
   return request(await socketPath(dataDir, runId, false), action);
+}
+
+export async function readRunOverview(dataDir: string, runId: string): Promise<RunOverview> {
+  const endpoint = await socketPath(dataDir, runId, false);
+  const response = await exchange(endpoint, "overview", 128);
+  // Older runs close the connection without a reply for an unknown command.
+  if (!response) return { state: await request(endpoint, "status") };
+  const { state, metrics } = JSON.parse(response);
+  if (!isControlState(state)) throw new Error("Invalid workflow overview response");
+  return {
+    state,
+    ...(metrics && [metrics.finished, metrics.agents, metrics.tokens].every(value => Number.isSafeInteger(value) && value >= 0)
+      && metrics.finished <= metrics.agents && { metrics }),
+  };
 }
 
 /** Acknowledges that the active attempt accepted an interruption. */
@@ -177,6 +204,7 @@ export async function openControl(
   onCancel: () => void,
   controls?: AgentControls,
   allowAgentRestart = true,
+  getMetrics?: () => RunMetrics,
 ): Promise<RunControl> {
   const endpoint = await socketPath(dataDir, runId, true);
   let state: ControlState = "running";
@@ -191,6 +219,10 @@ export async function openControl(
     // A monitor going away must not terminate the workflow.
     socket.on("error", () => socket.destroy());
     receive(socket, (action) => {
+      if (action === "overview") {
+        socket.end(JSON.stringify({ state, metrics: getMetrics?.() }));
+        return;
+      }
       const agentAction = parseAgentAction(action);
       if (agentAction) {
         if (state === "cancelling") socket.end(state);

@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { resolveBackendOptions } from "../providers/options.js";
+import type { AgentChoice } from "../agent-settings.js";
 import { WorkflowInputError } from "../errors.js";
-import type { AgentUsage, UsagePricing, WorkflowAgentCall, WorkflowAgentMeta, WorkflowAgentRunner } from "../types.js";
+import type { AgentUsage, UsagePricing, WorkflowAgentCall, WorkflowAgentMeta, WorkflowAgentOptions, WorkflowAgentRunner } from "../types.js";
 import { addUsage, EMPTY_USAGE, priceUsage } from "../usage.js";
 import { narrowSandbox } from "./access.js";
 import { buildSubagentPrompt } from "./prompt.js";
@@ -94,6 +96,10 @@ export class PiCliAgentRunner implements WorkflowAgentRunner {
   private modelsConfigReady: Promise<void> | undefined;
 
   constructor(private readonly options: PiCliAgentRunnerOptions = {}) {}
+
+  resolveOptions(options: WorkflowAgentOptions, choice: AgentChoice): WorkflowAgentOptions {
+    return resolveBackendOptions(options, "pi", this.options.model, this.options.thinking, choice);
+  }
 
   async run(
     call: WorkflowAgentCall,

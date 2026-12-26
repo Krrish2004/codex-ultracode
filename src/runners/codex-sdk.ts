@@ -2,7 +2,9 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Codex, type CodexOptions, type SandboxMode, type Thread, type ThreadOptions } from "@openai/codex-sdk";
-import type { AgentUsage, UsagePricing, WorkflowAgentCall, WorkflowAgentMeta, WorkflowAgentRunner } from "../types.js";
+import { resolveBackendOptions } from "../providers/options.js";
+import type { AgentChoice } from "../agent-settings.js";
+import type { AgentUsage, UsagePricing, WorkflowAgentCall, WorkflowAgentMeta, WorkflowAgentOptions, WorkflowAgentRunner } from "../types.js";
 import { priceUsage } from "../usage.js";
 import { isMcpRestricted, listMcpServers, mcpOverrides, narrowSandbox, type McpServers } from "./access.js";
 import { codexUsageSince, runCodexFork, type CodexTurn, type CodexUsage } from "./codex-fork.js";
@@ -58,6 +60,10 @@ export class CodexSdkAgentRunner implements WorkflowAgentRunner {
   readonly reportsResponding = true;
 
   constructor(private readonly options: CodexSdkAgentRunnerOptions = {}) {}
+
+  resolveOptions(options: WorkflowAgentOptions, choice: AgentChoice): WorkflowAgentOptions {
+    return resolveBackendOptions(options, "codex", this.options.model, this.options.modelReasoningEffort, choice);
+  }
 
   async run(call: WorkflowAgentCall, signal?: AbortSignal, onMeta?: OnMeta): Promise<unknown> {
     let sessionId: string | undefined;
@@ -196,13 +202,14 @@ export class CodexSdkAgentRunner implements WorkflowAgentRunner {
     const access = call.options.access;
     const network = access?.network === false ? false : options.networkAccessEnabled;
     const noWeb = access?.webSearch === false;
+    const model = call.modelOverride ?? options.model;
     const effort = (call.options.effort as ThreadOptions["modelReasoningEffort"]) ?? options.modelReasoningEffort;
     return {
       workingDirectory,
       sandboxMode: narrowSandbox(options.sandboxMode ?? "workspace-write", call),
       skipGitRepoCheck: options.skipGitRepoCheck ?? true,
       approvalPolicy: options.approvalPolicy ?? "never",
-      ...(options.model !== undefined ? { model: options.model } : {}),
+      ...(model !== undefined ? { model } : {}),
       ...(network !== undefined ? { networkAccessEnabled: network } : {}),
       ...(!noWeb && options.webSearchMode !== undefined ? { webSearchMode: options.webSearchMode } : {}),
       ...(noWeb ? { webSearchEnabled: false } : options.webSearchEnabled !== undefined ? { webSearchEnabled: options.webSearchEnabled } : {}),

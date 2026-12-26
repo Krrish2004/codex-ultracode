@@ -253,3 +253,27 @@ test("MCP dispatch controls use project ownership and acknowledge the actual sch
   assert.match(await send("stop-agent"), /positive agent index/);
   assert.equal(JSON.parse(await send("continue")).state, "running");
 });
+
+test("native statusline shows only the current project's recent workflow alongside the thread", async t => {
+  await home(t);
+  const cwd = await dir(t);
+  const { recordFinish } = await import("../src/cli/ultracode.js");
+  const server = new WorkflowMcpServer({ cwd, version: "1" });
+  t.after(() => server.close());
+  const rpc = async (method: string, params: Record<string, unknown> = {}) =>
+    (await server.handle({ jsonrpc: "2.0", id: 1, method, params }) as any).result;
+  const provider = (await rpc("tools/list")).tools.find((item: any) => item.name === "workflow_footer");
+  const uri = provider._meta["openai/ui"].entrypoints[0].resourceUri;
+  const read = async (folder: string) => {
+    const thread = { name: "My thread", model: { display_name: "Astra" }, workspace: { cwd: folder } };
+    const response = await rpc("resources/read", { uri, _meta: { "com.openai/codex-statusline-state": { thread } } });
+    return response.contents[0].text;
+  };
+  await recordFinish(cwd, "docs-demo", "completed", Date.now() - 17000, 4, 4, 354900);
+  const same = await read(cwd);
+  assert.match(same, /My thread/);
+  assert.match(same, /docs-demo.*4\/4.*354.9k tokens.*completed/);
+  assert.doesNotMatch(await read(await dir(t)), /docs-demo/);
+  await recordFinish(cwd, "bad#[fg=red]", "failed", Date.now(), 1, 2, 0);
+  assert.doesNotMatch(await read(cwd), /#\[fg/);
+});

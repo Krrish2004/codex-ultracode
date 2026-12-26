@@ -56,7 +56,7 @@
     "typecheck": "tsc -p tsconfig.test.json && tsc -p tsconfig.web.json"
   },
   "dependencies": {
-    "@openai/codex-sdk": "0.179.0",
+    "@openai/codex-sdk": "0.180.0",
     "ajv": "^8.17.1",
     "string-width": "7.2.0",
     "typescript": "^5.7.0"

@@ -2,11 +2,13 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { parseAgentSettings, readAgentSettings, writeAgentSettings } from "./agent-settings.js";
 import type { RunFlags } from "./cli/commands.js";
 import { workflowDataDir } from "./paths.js";
 import { builtInCommand, modeCommand, PLAN_SIZES } from "./cli/ultracode.js";
 
 const OPTIONS = {
+  "agent-settings": { type: "string" },
   user: { type: "boolean" },
   snapshot: { type: "boolean" },
   strict: { type: "boolean" },
@@ -27,9 +29,11 @@ const OPTIONS = {
   "allow-checks": { type: "boolean" },
   size: { type: "string" },
   check: { type: "string" },
+  fullscreen: { type: "boolean" },
   tui: { type: "boolean" },
   short: { type: "boolean" },
   progress: { type: "boolean" },
+  live: { type: "boolean" },
   design: { type: "boolean" },
   mode: { type: "string" },
   args: { type: "string" },
@@ -57,8 +61,12 @@ const OPTIONS = {
 const HELP = `codex-workflow — run Claude-compatible dynamic workflows, backed by Codex, Gemini CLI, or pi.
 
 Usage:
-  codex-workflow tui [runId]               Live terminal dashboard and run history
+  codex-workflow effort                   Adjust workflow effort and toggle Ultracode
+  codex-workflow config                   Manage workflow settings
+  codex-workflow agents [show|set|reset]  Project model and effort rules
+  codex-workflow tui [runId] [--fullscreen]  Inline workflow panel or full dashboard
   codex-workflow demo [--json]             Offline demo with five simulated agents
+  codex-workflow self-test --live [--json]  Test parallel Codex agents and pause/continue with synthetic input
   codex-workflow ultracode [on|off|status|toggle]   Set automatic planning for this project
   codex-workflow ultracode session on|off|toggle    Override only this launcher session
   codex-workflow ultracode keyword on|off           Allow one-turn keyword activation
@@ -98,6 +106,7 @@ Run options:
   --args <json|@file.json>   Arguments passed to the workflow as \`args\`
   --config <path>            Provider config file (TS/JS); auto-discovers codex-workflow.config.* in cwd / data dir
   --provider <name>          Run-level default provider from the config (per-agent: agent({provider}))
+  --agent-settings <json>    Override model and effort for this run or agents set
   --size <size>              Advisory plan size: small, medium, large or unrestricted
   --detach                   Run in the background and notify when finished (run, ask, implement, resume)
   --strict                   Reject clocks, randomness, imports and host access in the script
@@ -205,7 +214,48 @@ async function main(): Promise<number> {
     return command === undefined && !values.help ? 1 : 0;
   }
 
+  if (command === "self-test") {
+    if (!values.live || positionals.length !== 1 || Object.keys(values).some(name => name !== "live" && name !== "json")) {
+      console.error("Usage: codex-workflow self-test --live [--json] (uses Codex usage)");
+      return 2;
+    }
+    const { selfTestCommand } = await import("./cli/self-test.js");
+    return selfTestCommand(values.json === true);
+  }
+  if (values.live) {
+    console.error("Use --live with self-test.");
+    return 2;
+  }
+
   const flags = values as RunFlags & { short?: boolean };
+  if (values["agent-settings"] !== undefined) {
+    if (!["ask", "run", "resume", "implement", "agents"].includes(command)) {
+      console.error("--agent-settings requires ask, run, resume, implement or agents set.");
+      return 2;
+    }
+    flags.agentSettings = parseAgentSettings(JSON.parse(values["agent-settings"]));
+    delete values["agent-settings"];
+  }
+  if (command === "effort" || command === "config") {
+    const { effortCommand } = await import("./cli/effort.js");
+    return effortCommand(flags.cwd ?? process.cwd(), command);
+  }
+  if (command === "agents") {
+    const cwd = flags.cwd ?? process.cwd();
+    const action = target ?? "show";
+    if (positionals.length > 2 || !["show", "set", "reset"].includes(action) ||
+        (action === "set") !== !!flags.agentSettings) {
+      console.error("Usage: codex-workflow agents show | set --agent-settings JSON | reset");
+      return 2;
+    }
+    if (action !== "show") await writeAgentSettings(cwd, flags.agentSettings ?? {});
+    console.log(JSON.stringify(await readAgentSettings(cwd), null, 2));
+    return 0;
+  }
+  if (values.fullscreen && command !== "tui" && command !== "watch") {
+    console.error("Use --fullscreen with tui or watch.");
+    return 2;
+  }
   if (values.size !== undefined && (command !== "ask" || !PLAN_SIZES.some(size => size === values.size))) {
     console.error("Use ask --size small|medium|large|unrestricted.");
     return 2;
@@ -252,7 +302,7 @@ async function main(): Promise<number> {
   }
   if (command === "implement" || command === "apply") {
     const allowed = command === "implement"
-      ? ["cwd", "json", "quiet", "no-progress", "design", "check", "max-agents", "budget"]
+      ? ["cwd", "json", "quiet", "no-progress", "design", "check", "max-agents", "budget", "agentSettings"]
       : ["cwd", "json"];
     const unsupported = Object.keys(values).find(name => !allowed.includes(name));
     if (unsupported) {
@@ -332,7 +382,7 @@ async function main(): Promise<number> {
     const args = process.argv.slice(2);
     const index = args.indexOf("--tui");
     if (index !== -1 && (args.indexOf("--") === -1 || index < args.indexOf("--"))) args.splice(index, 1);
-    return terminal(flags.cwd ?? process.cwd(), dashboard ? target : undefined, dashboard ? undefined : args);
+    return terminal(flags.cwd ?? process.cwd(), dashboard ? target : undefined, dashboard ? undefined : args, !!values.fullscreen);
   }
   if (command === "ask" || command === "demo")
     return builtInCommand(command, positionals.slice(1).join(" "), flags);

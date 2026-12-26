@@ -2,21 +2,32 @@ import { execFile, spawn } from "node:child_process";
 import { closeSync, mkdtempSync, openSync, readSync, rmdirSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { emitKeypressEvents, type Key } from "node:readline";
+import { PassThrough } from "node:stream";
+import { MouseInput } from "./mouse-input.js";
+import { paneLayout } from "./workflow-panes.js";
+import { point } from "./pointer.js";
+import width from "string-width";
+import { emitKeypressEvents, type Interface, type Key } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { workflowDataDir } from "../paths.js";
+import { readAgentSettings, writeAgentSettings } from "../agent-settings.js";
+import { changeModelEditor, modelEditor } from "./model-editor.js";
 import { controlAgent, controlRun, type ControlState } from "./control.js";
 import { ActivityReader } from "./activity.js";
 import { SnapshotReader } from "./snapshot.js";
-import { PLAN_SIZES, ProjectMode, projectRoot } from "./ultracode.js";
+import { hasUltracodeKeyword, PLAN_SIZES, ProjectMode, projectRoot } from "./ultracode.js";
 import {
   activate,
+  backToParent,
   beginSave,
   clean,
+  compactFrame,
   cycleMaxAgents,
-  filters,
+  editQuestion,
+  cycleFilter,
   frame,
+  inAgentList,
   monitorRun,
   move,
   moveAgent,
@@ -24,6 +35,7 @@ import {
   newView,
   parallelQuestion,
   requestControl,
+  rows,
   toggleFollow,
   updateHistory,
   updateSnapshot,
@@ -57,6 +69,7 @@ export async function editSave(
   view.message = "";
   if (key.name !== "return") {
     if (key.name === "escape") delete view.save;
+    else if (key.name === "tab") editor.scope = editor.scope === "project" ? "user" : "project";
     else if (key.name === "backspace") editor.name = Array.from(editor.name).slice(0, -1).join("");
     else if (str && !key.ctrl && !key.meta && !str.includes("\x1b"))
       editor.name = (editor.name + clean(str)).slice(0, 255);
@@ -70,7 +83,7 @@ export async function editSave(
   }
   try {
     // Capture both pipes outside the TTY and keep user-provided names positional.
-    const args = [cli, "save", "--cwd", editor.cwd, "--", editor.runId, name];
+    const args = [cli, "save", "--cwd", editor.cwd, ...(editor.scope === "user" ? ["--user"] : []), "--", editor.runId, name];
     const { stdout } = await execute(process.execPath, args);
     delete view.save;
     view.message = clean(stdout).trim() || "Saved workflow " + name;
@@ -131,7 +144,7 @@ function navigate(state: View, page: View["page"]) {
   }
 }
 
-export async function terminal(cwd: string, target?: string, args?: string[]): Promise<number> {
+export async function terminal(cwd: string, target?: string, args?: string[], fullscreen = false): Promise<number> {
   const input = process.stdin,
     output = process.stdout;
   if (!input.isTTY || !output.isTTY) {
@@ -168,7 +181,7 @@ export async function terminal(cwd: string, target?: string, args?: string[]): P
     }
     return projects.get(dir) === mode.root;
   }
-  // The standalone viewer can browse all projects. The F6 popup stays scoped to its launcher.
+  // The standalone viewer can browse all projects. The F6 dock stays scoped to its launcher.
   async function history() {
     const all = await reader.list();
     return process.env.CODEX_ULTRA_SESSION === "1"
@@ -193,22 +206,41 @@ export async function terminal(cwd: string, target?: string, args?: string[]): P
   const error = (e: unknown) => {
     view.message = e instanceof Error ? e.message : String(e);
   };
+  let inlineLines = 0;
+  let inlineWidth = 0;
+  let origin = 1;
+  let reporting = false;
+  const docked = fullscreen && process.env.CODEX_ULTRA_SESSION === "1";
+  const height = () => {
+    const rows = output.rows || 24;
+    return fullscreen ? rows : Math.min(rows, Math.max(5, Math.min(12, Math.floor(rows / 2))));
+  };
+  function clearInline() {
+    if (!inlineLines) return "";
+    const up = Math.min(inlineLines, output.rows || 24) - 1;
+    inlineLines = 0;
+    return "\r" + (up > 0 ? "\x1b[" + up + "A" : "") + "\x1b[J";
+  }
   function draw() {
     if (done) return;
-    const next = frame(view, output.columns || 80, output.rows || 24, !process.env.NO_COLOR);
-    if (next !== lastFrame) {
-      output.write(
-        "\x1b[H" +
-          next
-            .split("\r\n")
-            .map((line) => line + "\x1b[K")
-            .join("\r\n") +
-          "\x1b[J",
-      );
-      lastFrame = next;
+    const render = !fullscreen || (docked && height() < 17) ? compactFrame : frame;
+    view.panes = (output.columns || 80) >= 62 && height() >= 7;
+    const next = render(view, output.columns || 80, height(), !process.env.NO_COLOR);
+    if (next === lastFrame) return;
+    const lines = next.split("\r\n");
+    if (fullscreen) {
+      output.write("\x1b[H" + lines.map(line => line + "\x1b[K").join("\r\n") + "\x1b[J");
+    } else {
+      const request = inlineLines !== lines.length || inlineWidth !== output.columns || !lastFrame;
+      if (request) reporting = true;
+      output.write(clearInline() + next + (request ? "\x1b[6n" : ""));
+      inlineLines = lines.length;
+      inlineWidth = output.columns;
     }
+    lastFrame = next;
   }
   async function refresh() {
+    if (view.models) return;
     updateHistory(view, await history());
     if (view.save) return;
     if (view.page !== "compose") await readPreferences();
@@ -237,6 +269,7 @@ export async function terminal(cwd: string, target?: string, args?: string[]): P
     current = id;
     delete view.snapshot;
     view.cursor = view.offset = 0;
+    view.agentList = false;
     view.filter = "all";
     view.collapsed.clear();
     navigate(view, "tree");
@@ -261,9 +294,10 @@ export async function terminal(cwd: string, target?: string, args?: string[]): P
       return;
     }
     if (paste) {
+      if (view.models) return;
       const text = clean(str || "").replaceAll("\n", " ");
       if (view.save) return editSave(view, text, {});
-      if (view.page === "compose" && !view.confirm) view.input = (view.input + text).slice(0, 4000);
+      if (view.page === "compose" && !view.confirm) editQuestion(view, "insert", text);
       return;
     }
     if ((key.ctrl && name === "c") || name === "f6") {
@@ -293,8 +327,30 @@ export async function terminal(cwd: string, target?: string, args?: string[]): P
       return;
     }
     if (view.save) return editSave(view, str, key);
+    if (view.models) {
+      view.message = "";
+      if (name === "escape") delete view.models;
+      else if (name === "return") {
+        await writeAgentSettings(cwd, view.models.settings);
+        view.agentSettings = view.models.settings;
+        delete view.models;
+        view.message = "Saved Codex settings for new runs in this project";
+      } else view.models = changeModelEditor(view.models, name);
+      return;
+    }
+    const browsing = view.page === "tree" || view.page === "agent";
+    if ((browsing || view.page === "history" || view.page === "compose") &&
+        (name === "f2" || (str === "m" && view.page !== "compose"))) {
+      view.message = "";
+      view.agentSettings = await readAgentSettings(cwd);
+      view.models = modelEditor(view.agentSettings, view.maxAgents, browsing ? rows(view)[view.cursor] : undefined);
+      return;
+    }
     if (view.page === "compose") {
-      if (name === "escape") navigate(view, "history");
+      view.message = "";
+      if (key.meta && name === "w" && view.keyword && !view.ultra && hasUltracodeKeyword(view.input)) {
+        view.ignoreKeyword = !view.ignoreKeyword;
+      } else if (name === "escape") navigate(view, "history");
       else if (name === "tab") view.design = !view.design;
       else if (name === "f7") await toggleMode();
       else if (name === "f8" && parallelQuestion(view)) cycleMaxAgents(view);
@@ -302,10 +358,18 @@ export async function terminal(cwd: string, target?: string, args?: string[]): P
         const next = PLAN_SIZES[(PLAN_SIZES.indexOf(view.planSize) + 1) % PLAN_SIZES.length]!;
         await mode.setSize(next);
         view.planSize = next;
-      } else if (name === "backspace") view.input = Array.from(view.input).slice(0, -1).join("");
+      } else if (["backspace", "delete", "left", "right", "home", "end"].includes(name)) editQuestion(view, name);
+      else if (key.ctrl && name === "a") editQuestion(view, "home");
+      else if (key.ctrl && name === "e") editQuestion(view, "end");
       else if (name === "return" && view.input.trim()) view.confirm = "launch";
       else if (str && !key.ctrl && !key.meta && !str.includes("\x1b"))
-        view.input = (view.input + clean(str)).slice(0, 4000);
+        editQuestion(view, "insert", clean(str));
+      return;
+    }
+    if (str === "z" && !docked) {
+      output.write(fullscreen ? "\x1b[?1049l" : clearInline() + "\x1b[?1049h");
+      fullscreen = !fullscreen;
+      lastFrame = "";
       return;
     }
     if (str === "q") {
@@ -336,12 +400,20 @@ export async function terminal(cwd: string, target?: string, args?: string[]): P
     if (name === "escape" || name === "left" || (str === "?" && view.page === "help")) {
       if (view.page === "help") navigate(view, previous);
       else if (view.page === "history") exit();
+      else if (backToParent(view)) return;
       else if (view.page === "tree") navigate(view, "history");
       else navigate(view, "tree");
       return;
     }
-    const step = Math.max(1, output.rows - 8);
-    if (name === "up" || str === "k") move(view, -1);
+    const step = view.panes && view.page === "agent" ? paneLayout(output.columns, height()).room : Math.max(1, height() - (fullscreen ? 8 : 4));
+    if (view.panes && view.page === "agent" && (name === "up" || name === "down")) {
+      const prior = view.cursor;
+      moveAgent(view, name === "up" ? "[" : "]", true);
+      if (view.cursor !== prior) view.expanded = false;
+    } else if (view.panes && view.page === "agent" && name === "return") {
+      view.expanded = !view.expanded;
+      view.scroll = 0;
+    } else if (name === "up" || str === "k") move(view, -1);
     else if (name === "down" || str === "j") move(view, 1);
     else if (str === "[" || str === "]") {
       if (view.page === "tree") movePhase(view, str);
@@ -350,32 +422,31 @@ export async function terminal(cwd: string, target?: string, args?: string[]): P
     else if (name === "pagedown") move(view, step);
     else if (name === "home") move(view, -Infinity);
     else if (name === "end") move(view, 1e8);
-    else if (str === "n" && view.page === "history") {
+    else if (view.page === "history" && (str === "n" || (name === "return" && !view.history.length))) {
       view.input = "";
+      delete view.caret;
+      view.ignoreKeyword = false;
       view.design = false;
       navigate(view, "compose");
+      view.agentSettings = await readAgentSettings(cwd);
     } else if (str === "d" && view.page === "history") await start(["demo"], cwd);
     else if (name === "return" || name === "right") {
       const record = view.history[view.cursor];
       if (view.page === "history" && record) await select(record.runId);
-      else if (view.page === "tree") activate(view);
+      else if (view.page === "tree") {
+        view.expanded = false;
+        activate(view);
+      }
+    } else if (str === "p" && browsing && current && view.control &&
+               view.snapshot?.record.status === "running") {
+      const op = view.control === "paused" ? "continue" : "pause";
+      view.control = await controlRun(dataDir, current, op);
+      view.message = op === "pause" ? "Paused new calls · Active agents can finish" : "Resumed";
     } else if (view.page === "tree" && view.snapshot && current) {
-      const record = view.snapshot.record;
       if (str === "o") navigate(view, "result");
       if (str === "l") navigate(view, "logs");
       if (str === "a") toggleFollow(view);
-      if (str === "f") {
-        view.following = false;
-        view.activity = [];
-        view.filter = filters[(filters.indexOf(view.filter) + 1) % filters.length]!;
-        view.cursor = view.offset = 0;
-        view.collapsed.clear();
-      }
-      if (str === "p" && view.control && record.status === "running") {
-        const op = view.control === "paused" ? "continue" : "pause";
-        view.control = await controlRun(dataDir, current, op);
-        view.message = op === "pause" ? "Paused new calls · Active agents can finish" : "Resumed";
-      }
+      if (str === "f" && (!view.panes || inAgentList(view))) cycleFilter(view);
     }
   }
 
@@ -402,23 +473,50 @@ export async function terminal(cwd: string, target?: string, args?: string[]): P
   }
   const press = (str: string, key: Key) => enqueue(() => handle(str, key));
   const resize = () => {
+    // tmux reflows the old rows before delivering SIGWINCH.
+    if (inlineLines && output.columns && output.columns < inlineWidth && process.env.TMUX) {
+      inlineLines = lastFrame.split("\r\n").reduce((count, line) =>
+        count + Math.max(1, Math.ceil(width(line) / output.columns)), 0);
+    }
     lastFrame = "";
     draw();
   };
+  const keyboard = new PassThrough();
+  const decoder = new MouseInput({
+    expectCursor: () => !fullscreen && reporting,
+    keys: data => { keyboard.write(data); },
+    cursor: row => {
+      if (!fullscreen && reporting) {
+        origin = Math.max(1, row - inlineLines + 1);
+        reporting = false;
+      }
+    },
+    mouse: event => enqueue(async () => {
+      if (paste || !lastFrame) return;
+      const compact = !fullscreen || (docked && height() < 17);
+      const key = point(view, { ...event, y: event.y - (fullscreen ? 1 : origin) + 1 },
+        lastFrame, output.columns || 80, height(), compact);
+      if (key === "alt-w") await handle("", { name: "w", meta: true });
+      else if (key) await handle(key.length === 1 ? key : "", { name: key });
+    }),
+  });
+  const receive = (data: Buffer) => decoder.write(data);
   const raw = input.isRaw;
   let timer: ReturnType<typeof setInterval> | undefined;
+  if (target && !view.history.some((r) => r.runId === target)) {
+    console.error("Unknown workflow run.");
+    return 1;
+  }
   try {
-    if (target && !view.history.some((r) => r.runId === target)) {
-      console.error("Unknown workflow run.");
-      return 1;
-    }
-    emitKeypressEvents(input);
+    // A lone Escape should dismiss the editor before the next shortcut arrives.
+    emitKeypressEvents(keyboard, { escapeCodeTimeout: 80 } as Interface & { escapeCodeTimeout: number });
     input.setRawMode(true);
     input.resume();
-    input.on("keypress", press);
+    keyboard.on("keypress", press);
+    input.on("data", receive);
     output.on("resize", resize);
     for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, exit);
-    output.write("\x1b[?1049h\x1b[?25l\x1b[?2004h");
+    output.write((fullscreen ? "\x1b[?1049h" : "\r\n") + "\x1b[?25l\x1b[?2004h\x1b[?1000h\x1b[?1006h");
     const live = view.history.find((r) => r.status === "running" && inProject(r.cwd));
     if (args) await start(args, process.cwd());
     else if (target || live) await select(target ?? live!.runId);
@@ -430,12 +528,15 @@ export async function terminal(cwd: string, target?: string, args?: string[]): P
   } finally {
     done = true;
     clearInterval(timer);
-    input.off("keypress", press);
+    input.off("data", receive);
+    decoder.close();
+    keyboard.off("keypress", press);
+    keyboard.destroy();
     output.off("resize", resize);
     for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.off(sig, exit);
     input.setRawMode(raw);
     input.pause();
-    output.write("\x1b[0m\x1b[?2004l\x1b[?25h\x1b[?1049l");
+    output.write((fullscreen ? "\x1b[?1049l" : clearInline()) + "\x1b[?1006l\x1b[?1000l\x1b[0m\x1b[?2004l\x1b[?25h");
   }
   return 0;
 }

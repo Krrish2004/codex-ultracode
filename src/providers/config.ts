@@ -86,7 +86,7 @@ export const SANDBOX_MODES = ["read-only", "workspace-write", "danger-full-acces
 export const APPROVAL_MODES = ["never", "on-request", "on-failure", "untrusted"];
 export const REASONING_EFFORTS: string[] = [...EFFORT_LEVELS];
 /** pi has no "max" level. */
-export const PI_THINKING_LEVELS = REASONING_EFFORTS.filter((level) => level !== "max");
+export const PI_THINKING_LEVELS = ["minimal", "low", "medium", "high", "xhigh"];
 export const WEB_SEARCH_MODES = ["disabled", "cached", "live"];
 const COMMON_FIELDS = ["backend", "model", "models", "agentTimeoutMs", "baseInstructions", "pricing"];
 const BACKEND_FIELDS: Record<ProviderBackend, string[]> = {

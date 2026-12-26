@@ -12,7 +12,7 @@ const launcher = fileURLToPath(new URL("../bin/codex-ultra", import.meta.url));
 const ptyAvailable = process.platform === "linux" && spawnSync("tmux", ["-V"]).status === 0 &&
   spawnSync("script", ["--version"]).status === 0;
 
-test("the launcher expands the exact /ultracode composer command", {
+test("the launcher handles exact /ultracode, /workflows, /effort, and /config composer commands", {
   skip: !ptyAvailable, timeout: 15_000,
 }, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "workflow-slash-"));
@@ -26,7 +26,13 @@ while IFS= read -erp '› ' line; do
   printf 'PROMPT-RECORDED\\n'
 done
 `, { mode: 0o700 });
-  await writeFile(path.join(dir, "codex-workflow"), "#!/bin/sh\necho OFF\n", { mode: 0o700 });
+  await writeFile(path.join(dir, "codex-workflow"), `#!/bin/sh
+case "$1" in
+  tui) echo WORKFLOWS-DOCK; bash -c 'read -rsn 1 key' ;;
+  effort|config) echo "SETTINGS-$1"; read -r line ;;
+  *) echo OFF ;;
+esac
+`, { mode: 0o700 });
   const child = spawn("script", ["-qefc",
     'stty rows 26 cols 100; exec "$LAUNCHER"', "/dev/null"], {
     cwd: dir,
@@ -50,15 +56,23 @@ done
   try {
     await waitFor(() => output.includes("CODEX-COMPOSER") && output.includes("› "));
     const socket = (await readFile(path.join(dir, "tmux"), "utf8")).split(",")[0]!;
+    const tmux = (...args: string[]) => spawnSync("tmux", ["-S", socket, ...args], { encoding: "utf8" }).stdout.trimEnd();
+    const main = tmux("display-message", "-p", "#{pane_id}");
     function composerEndsWith(text: string): boolean {
-      const captured = spawnSync("tmux", ["-S", socket, "capture-pane", "-p"], { encoding: "utf8" });
-      return captured.stdout?.trimEnd().endsWith(`› ${text}`) === true;
+      return tmux("capture-pane", "-pt", main).endsWith(text ? `› ${text}` : "›");
     }
     const argumentsText = "'a literal argument'  $(touch injected); path/to/file $HOME";
     const cases = [
       { keys: " ", expected: `$ultracode ${argumentsText}`, accept: argumentsText },
       { keys: "/ultracodex keep", expected: "/ultracodex keep" },
       { keys: "/help", expected: "/help" },
+      { keys: "/workflows with arguments", expected: "/workflows with arguments" },
+      { keys: "/workflows-extra", expected: "/workflows-extra" },
+      { keys: "/effort high", expected: "/effort high" },
+      { keys: "/effort-extra", expected: "/effort-extra" },
+      { keys: "/config list", expected: "/config list" },
+      { keys: "/configuration", expected: "/configuration" },
+      { keys: "/Config", expected: "/Config" },
       { keys: "mention /ultracode here", expected: "mention /ultracode here" },
       { keys: "/ultracode/file keep", expected: "/ultracode/file keep" },
       { keys: "\r", expected: "$ultracode after Enter", accept: "after Enter" },
@@ -83,6 +97,34 @@ done
       assert.equal(prompts[index], input.expected, `Submitted prompt for ${JSON.stringify(input.keys)}`);
     }
     await assert.rejects(readFile(path.join(dir, "injected")), { code: "ENOENT" });
+    const currentPane = () => tmux("display-message", "-p", "#{pane_id}");
+    for (const command of ["effort", "config"]) {
+      child.stdin.write(`/${command}`);
+      await waitFor(() => composerEndsWith(`/${command}`));
+      child.stdin.write("\r");
+      await waitFor(() => output.includes(`SETTINGS-${command}`) && composerEndsWith(""));
+      assert.equal(currentPane(), main);
+      output = "";
+      child.stdin.write("\r");
+      await waitFor(() => output.includes("› "));
+    }
+    child.stdin.write("/workflows");
+    await waitFor(() => composerEndsWith("/workflows"));
+    child.stdin.write("\r");
+    await waitFor(() => output.includes("WORKFLOWS-DOCK") && composerEndsWith(""));
+    const dock = currentPane();
+    assert.notEqual(dock, main);
+    child.stdin.write("\x1b[<0;3;2M\x1b[<0;3;2m"); // Click the Codex pane.
+    await waitFor(() => currentPane() === main);
+    child.stdin.write("/workflows");
+    await waitFor(() => composerEndsWith("/workflows"));
+    child.stdin.write("\r");
+    await waitFor(() => currentPane() === dock && composerEndsWith(""));
+    assert.deepEqual((await readFile(path.join(dir, "prompts"), "utf8")).split("\0"), [
+      ...cases.map(input => input.expected), "",
+    ]);
+    child.stdin.write("\x1b"); // Escape closes the dock from its history screen.
+    await waitFor(() => currentPane() === main);
     child.stdin.end("quit-test\r");
     assert.equal((await closed)[0], 0);
   } finally {
