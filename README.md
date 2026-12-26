@@ -1,63 +1,82 @@
 # Codex Ultracode
 
-Codex Ultracode adds parallel planning, investigation, and verification to Codex. Ask a question
-from your Codex session or run a TypeScript or JavaScript workflow from the command line. Follow
-agents as they work in a terminal panel or a local web viewer. Custom workflows can use OpenAI
-Codex, Gemini CLI, and pi within the same run.
+[![CI](https://github.com/Krrish2004/codex-ultracode/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Krrish2004/codex-ultracode/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-46b99a)](LICENSE)
+[![Platform](https://img.shields.io/badge/Linux-x86__64-33465c)](docs/installation.md)
+
+**Run parallel agents from your usual Codex prompt.** Give Codex a task, inspect each agent’s evidence as it arrives, and get one answer with any unresolved questions called out.
+
+[Watch the demo](#watch-the-demo) · [Controls](#controls) · [Screenshots](#inside-a-run) · [Documentation](#documentation)
 
 ## Install
 
-The installer supports x86-64 Ubuntu and Debian. It sets up Node.js, Bun, and Codex if needed.
-Installing a missing tmux uses `sudo apt`.
+On **x86-64 Ubuntu or Debian**, paste this into a Bash terminal.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Krrish2004/codex-ultracode/main/install.sh | bash
 ```
 
-Open a new terminal and run `codex`. Use `codex login` if this PC is not signed in.
-Repeat the install command to update. To uninstall a default installation,
-run `~/.local/share/codex-dynamic-workflows/install.sh --uninstall`.
-See the [installation guide](docs/installation.md) for full setup and troubleshooting.
+Open a new terminal and run **`codex`**. Sign in on first use. The installer sets up the CLI, pinned runtimes, workflow skills, MCP server, status line and viewer. It can prompt for sudo to install tmux or OpenSSL. Native chat enhancements require a matching Codex version and glibc 2.39 or later.
 
-![Workflow inspector with simulated data](docs/images/workflow.png)
+Run the same command to update. [Installation details and removal](docs/installation.md) · [Inspect the installer](install.sh)
 
-## Try it
+## Watch the demo
 
-Run the offline demo to watch five simulated agents in the terminal.
+[![Recorded terminal demo of a simulated workflow](docs/media/demo.gif)](https://raw.githubusercontent.com/Krrish2004/codex-ultracode/main/docs/media/demo.mp4)
+
+[Download MP4](https://raw.githubusercontent.com/Krrish2004/codex-ultracode/main/docs/media/demo.mp4) · [View the recording on GitHub](docs/media/demo.mp4)
+
+Try the five-agent simulation on your machine without using model credits.
 
 ```bash
 codex-workflow demo --tui
 ```
 
-Start `codex` in your project. Type **ultracode** anywhere in a request for one parallel run.
-Use **Alt+W** to ignore the keyword for that prompt.
+## Your first workflow
 
-| In Codex | What it does |
+Type a request like this in Codex.
+
+> ultracode: Trace how a failed request is retried. Have one agent follow the client, another check the server, and a reviewer verify both against the tests. Cite the files and flag anything uncertain.
+
+![Plan the task, investigate in parallel, verify the evidence and synthesize one answer](docs/images/pipeline.svg)
+
+The built-in investigation runs read-only. Independent steps can start as soon as their inputs are ready. Reviewers can request follow-ups within the call limit. The default cap is six calls. Live requests count toward your Codex usage.
+
+## Controls
+
+| In Codex | Action |
 | --- | --- |
-| `/effort` | Press Tab to toggle Ultracode. Use the arrows for main model effort on the native frontend. Press Enter to save or s for this session. |
-| `/workflows` | Open the live panel. Click a phase or agent, or use the arrow keys and Enter. |
-| `/config` | Set the keyword trigger and workflow size. |
-| `m` in the panel | Choose model and effort for all agents, a phase, or one agent. |
+| `ultracode` in a prompt | Request parallel work for this turn. **Alt+W** ignores the keyword. |
+| `/effort` | Adjust the main model’s reasoning level on the native client. **Tab** toggles Ultracode independently. **s** applies to this session. **Enter** saves the selection. |
+| `/workflows` | Open the live panel under the conversation. Click a phase or agent, or use the arrows and **Enter**. **Esc** goes back. |
+| `/config` | Set the keyword trigger and workflow size. Use `/Config` for native Codex preferences. |
+| **m** in the panel | Set model and effort for all workflow agents, a phase, a label or one call. |
+| **p** · **f** · **s** | Pause or continue dispatch, filter agents, or save a completed workflow. |
 
-To verify two real agents and pause/resume without sending your project files, run
-`codex-workflow self-test --live`. This uses your Codex quota.
+## Inside a run
 
-You can also ask a one-off question from the terminal.
+![Workflow agent list and timing](docs/images/agents.png)
 
-```bash
-codex-workflow ask --mode ultra --tui -- "Trace how retries propagate through this project."
-```
+Open an agent to see its prompt, recent activity and result. Scroll with the mouse wheel or **j/k**. Press **Enter** to expand the details.
 
-The question runs with read-only agents and counts toward your Codex usage.
+![Agent details](docs/images/details.png)
 
-Automatic compaction defaults to 400,000 tokens, subject to the model context limit. [Change the threshold](docs/ultracode.md#automatic-context-compaction).
+### Choose how much work to delegate
+
+![Effort controls and the Ultracode toggle](docs/images/effort.png)
+
+Screenshots and the recording use offline examples. The main agent can also [assign models and effort programmatically](docs/ultracode.md#choose-models-and-reasoning-effort). Automatic context compaction defaults to **400,000 tokens**, subject to the model’s effective context limit. [Change the threshold](docs/ultracode.md#automatic-context-compaction).
+
+## Verify a live installation
+
+After signing in, run `codex-workflow self-test --live` to verify two concurrent Codex sessions and pause/resume. It uses synthetic arithmetic prompts in a temporary workspace and consumes Codex usage.
 
 ## Documentation
 
-- [Ultracode guide](docs/ultracode.md) for keyboard controls, parallel planning, and reviewed patches.
-- [Workflow authoring](docs/authoring.md) for scripting agents, dependencies, and structured output.
-- [CLI and API reference](docs/reference.md) for commands, replay, the viewer, and library use.
-- [Provider config](docs/reference.md#provider-config) for routing agents across backends and models.
+- [Installation, updates and removal](docs/installation.md)
+- [Ultracode guide](docs/ultracode.md) · [Native chat integration](docs/native-frontend.md)
+- [Workflow authoring and examples](docs/authoring.md) · [CLI and library reference](docs/reference.md)
+- [Provider configuration](docs/reference.md#provider-config) for Codex, Gemini CLI and pi
+- [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
-Based on [six-ddc/codex-dynamic-workflows](https://github.com/six-ddc/codex-dynamic-workflows)
-under the [MIT license](LICENSE).
+Based on [six-ddc/codex-dynamic-workflows](https://github.com/six-ddc/codex-dynamic-workflows) under the [MIT license](LICENSE). The optional Codex frontend uses [Apache 2.0](native/LICENSE) with [upstream notices](native/NOTICE).

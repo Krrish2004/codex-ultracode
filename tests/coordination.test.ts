@@ -277,3 +277,15 @@ test("native statusline shows only the current project's recent workflow alongsi
   await recordFinish(cwd, "bad#[fg=red]", "failed", Date.now(), 1, 2, 0);
   assert.doesNotMatch(await read(cwd), /#\[fg/);
 });
+
+test("the workflow authoring agent inherits project auto-compaction", async t => {
+  await home(t);
+  const cwd = await dir(t);
+  const { setAutoCompactTokens } = await import("../src/agent-settings.js");
+  await setAutoCompactTokens(cwd, 310000);
+  const runner = new ScriptedAgentRunner(call => {
+    assert.equal(call.autoCompactTokens, 310000);
+    return { script: "export const meta = {name:'sample',description:'test'}; return 1" };
+  });
+  assert.equal((await composeScript("compose", runner, cwd)).name, "sample");
+});
