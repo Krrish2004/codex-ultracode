@@ -14,10 +14,12 @@ import {
   frame,
   move,
   moveAgent,
+  movePhase,
   newView,
   requestControl,
   rows,
   textLines,
+  toggleFollow,
   updateHistory,
   updateSnapshot,
 } from "../src/cli/terminal-view.js";
@@ -73,6 +75,80 @@ const live: Snapshot = {
     index, key: "shared", label: "Inspect", phase: "Scan", state: "started",
   })),
 };
+
+test("follow tracks the latest running call across phases until manual navigation", () => {
+  const view = newView();
+  view.page = "tree";
+  view.filter = "failed";
+  view.collapsed.add("Scan");
+  updateSnapshot(view, live, "running");
+  toggleFollow(view);
+  assert.equal(rows(view)[view.cursor]?.agent?.index, 2);
+  assert.match(frame(view, 80, 14, false), /Following/);
+  const extra = { ...live.agents[1]!, phase: "Verify", index: 3 };
+  view.collapsed.add("Verify");
+  updateSnapshot(view, { ...live, agents: [...live.agents, extra] }, "running");
+  assert.equal(rows(view)[view.cursor]?.agent?.index, 3);
+  movePhase(view, "[");
+  assert.equal(rows(view)[view.cursor]?.label, "Verify");
+  movePhase(view, "[");
+  assert.equal(rows(view)[view.cursor]?.label, "Scan");
+  movePhase(view, "]");
+  updateSnapshot(view, live, "running");
+  assert.equal(rows(view)[view.cursor]?.label, "Verify");
+  assert.doesNotMatch(frame(view, 80, 14, false), /Following/);
+});
+
+test("a follow selection stays pinned during confirmation and on opening details", () => {
+  const view = newView();
+  view.page = "tree";
+  updateSnapshot(view, live, "running");
+  toggleFollow(view);
+  requestControl(view, "x");
+  const more = { ...live, agents: [...live.agents, { ...live.agents[0]!, index: 3 }] };
+  assert.equal(updateSnapshot(view, more, "running")?.index, 2);
+  assert.deepEqual(view.confirm, { action: "stop", runId: "wf_test", startedAt: 1, index: 2 });
+  view.confirm = "";
+  activate(view);
+  assert.equal(updateSnapshot(view, more, "running")?.index, 2);
+  assert.equal(view.page, "agent");
+});
+
+test("the question editor shows the effective keyword mode, size and call limit before launch", () => {
+  const view = newView();
+  view.page = "compose";
+  view.keyword = true;
+  view.input = "ultracoder is a substring";
+  assert.equal(askArgs(view)[2], "direct");
+  view.input = "Ultracode compare designs";
+  view.planSize = "large";
+  assert.equal(askArgs(view)[2], "ultra");
+  assert.ok(askArgs(view).includes("--max-agents"));
+  assert.deepEqual(askArgs(view).slice(5, 7), ["--size", "large"]);
+  const display = frame(view, 80, 16, false);
+  assert.match(display, /large/);
+  assert.match(display, /F9 Size/);
+  assert.match(display, /Up to 6 read-only calls/);
+  view.confirm = "launch";
+  assert.match(frame(view, 80, 14, false), /up to 6 calls/);
+  view.keyword = false;
+  assert.equal(askArgs(view)[2], "direct");
+});
+
+test("call usage and cumulative run usage stay distinct after replay", () => {
+  const view = newView();
+  const usage = { input: 100, cachedInput: 30, cacheWrite: 0, output: 10, costUsd: 0.01 };
+  view.snapshot = {
+    ...sample,
+    agents: [{ ...sample.agents[0]!, usage }],
+    record: { ...sample.record, usage: { ...usage, input: 300 } },
+  };
+  view.page = "agent";
+  view.cursor = 1;
+  assert.match(frame(view, 80, 24, false), /100 in \(30% cached\).*10 out.*\$0.0100/);
+  view.page = "result";
+  assert.match(frame(view, 80, 24, false), /300 in \(10% cached\)/);
+});
 
 test("x and r target a running invocation in the tree and details even when cache keys collide", () => {
   for (const page of ["tree", "agent"] as const) {
@@ -387,7 +463,7 @@ test("Ultracode cycles the displayed call budget and passes it to ask without ch
     assert.match(compact, /F8/);
     assert.match(compact, /compare \+ and -▏/);
     assert.deepEqual(askArgs(view), [
-      "ask", "--mode", "ultra", "--max-agents", String(limit), "--design", "--", view.input,
+      "ask", "--mode", "ultra", "--max-agents", String(limit), "--size", "medium", "--design", "--", view.input,
     ]);
     cycleMaxAgents(view);
   }

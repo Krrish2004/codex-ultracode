@@ -2,12 +2,14 @@ import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import width from "string-width";
 import type { RunRecord } from "../run-store.js";
+import { formatUsage } from "../usage.js";
 import type { AgentAction, ControlState } from "./control.js";
 import type { AgentRow, Snapshot } from "./snapshot.js";
+import { hasUltracodeKeyword, type PlanSize } from "./ultracode.js";
 
 type Page = "history" | "tree" | "agent" | "result" | "logs" | "help" | "compose";
-type Filter = "all" | "started" | "failed" | "completed" | "cached";
-export const filters: Filter[] = ["all", "started", "failed", "completed", "cached"];
+type Filter = "all" | AgentRow["state"];
+export const filters: Filter[] = ["all", "started", "failed", "completed", "cached", "skipped"];
 const agentLimits = [6, 12, 24, 64] as const;
 interface AgentConfirmation {
   action: AgentAction;
@@ -37,6 +39,10 @@ export interface View {
   control?: ControlState;
   activity: string[];
   ultra: boolean;
+  keyword: boolean;
+  session: boolean;
+  planSize: PlanSize;
+  following: boolean;
   maxAgents: (typeof agentLimits)[number];
   design?: boolean;
   filter: Filter;
@@ -59,6 +65,10 @@ export function newView(): View {
     notices: [],
     activity: [],
     ultra: false,
+    keyword: false,
+    session: false,
+    planSize: "medium",
+    following: false,
     maxAgents: agentLimits[0],
     filter: "all",
     collapsed: new Set(),
@@ -73,6 +83,10 @@ export function newView(): View {
 
 export function cycleMaxAgents(view: View) {
   view.maxAgents = agentLimits[(agentLimits.indexOf(view.maxAgents) + 1) % agentLimits.length]!;
+}
+
+export function parallelQuestion(view: View): boolean {
+  return view.ultra || (view.keyword && hasUltracodeKeyword(view.input));
 }
 
 function saveTarget(view: View) {
@@ -190,6 +204,7 @@ function runAction(view: View, agent?: AgentRow) {
 export function requestControl(view: View, key: "x" | "r") {
   const record = view.snapshot?.record;
   if (!record || (view.page !== "tree" && view.page !== "agent")) return;
+  view.following = false;
   const agent = rows(view)[view.cursor]?.agent;
   if (agent && canControlAgent(view, agent)) {
     view.confirm = {
@@ -234,6 +249,31 @@ export function updateHistory(view: View, records: RunRecord[]) {
     view.cursor = Math.max(0, records.findIndex((record) => record.runId === active));
 }
 
+function followTarget(view: View): AgentRow | undefined {
+  const snap = view.snapshot;
+  if (!view.following || !snap || view.page !== "tree" || view.confirm) return;
+  // Snapshot rows are in invocation order, even when phases overlap.
+  for (let i = snap.agents.length - 1; i >= 0; i--) {
+    const agent = snap.agents[i]!;
+    if (agent.state !== "started") continue;
+    view.collapsed.delete(agent.phase);
+    return agent;
+  }
+}
+
+export function toggleFollow(view: View): void {
+  if (view.page !== "tree" || view.snapshot?.record.status !== "running") return;
+  view.following = !view.following;
+  if (!view.following) return;
+  if (view.filter !== "all") {
+    view.filter = "all";
+    view.cursor = view.offset = 0;
+  }
+  view.activity = [];
+  const target = followTarget(view);
+  if (target) view.cursor = rows(view).findIndex((row) => row.agent?.index === target.index);
+}
+
 export function updateSnapshot(view: View, snap: Snapshot, control?: ControlState) {
   const focus = rows(view)[view.cursor];
   const previous = view.snapshot?.record;
@@ -241,12 +281,15 @@ export function updateSnapshot(view: View, snap: Snapshot, control?: ControlStat
   observeRun(view, snap.record);
   if (control) view.control = control;
   else delete view.control;
+  if (snap.record.status !== "running" || previous?.runId !== snap.record.runId || previous.startedAt !== snap.record.startedAt)
+    view.following = false;
 
   // The index identifies the invocation. Parallel calls can share a journal key.
+  const target = followTarget(view) ?? focus?.agent;
   const list = rows(view);
-  if (focus) {
+  if (target || focus) {
     const same = list.findIndex((row) =>
-      focus.agent ? row.agent?.index === focus.agent.index : !row.agent && row.label === focus.label,
+      target ? row.agent?.index === target.index : !row.agent && row.label === focus?.label,
     );
     view.cursor = same >= 0 ? same : Math.min(view.cursor, Math.max(0, list.length - 1));
     if (same < 0 && view.page === "agent") {
@@ -279,6 +322,7 @@ export function updateSnapshot(view: View, snap: Snapshot, control?: ControlStat
 
 export function move(view: View, delta: number) {
   if (view.page === "tree" || view.page === "history") {
+    view.following = false;
     view.activity = [];
     const count = view.page === "tree" ? rows(view).length : view.history.length;
     view.cursor = Math.max(0, Math.min(view.cursor + delta, count - 1));
@@ -288,12 +332,12 @@ export function move(view: View, delta: number) {
   }
 }
 
-export function moveAgent(view: View, key: "[" | "]") {
-  if (view.page !== "agent") return;
+function moveToRow(view: View, key: "[" | "]", agent: boolean): void {
+  view.following = false;
   const list = rows(view);
   const step = key === "[" ? -1 : 1;
   for (let i = view.cursor + step; i >= 0 && i < list.length; i += step) {
-    if (!list[i]?.agent) continue;
+    if (Boolean(list[i]?.agent) !== agent) continue;
     view.cursor = i;
     view.scroll = 0;
     view.activity = [];
@@ -301,7 +345,16 @@ export function moveAgent(view: View, key: "[" | "]") {
   }
 }
 
+export function moveAgent(view: View, key: "[" | "]"): void {
+  if (view.page === "agent") moveToRow(view, key, true);
+}
+
+export function movePhase(view: View, key: "[" | "]"): void {
+  if (view.page === "tree") moveToRow(view, key, false);
+}
+
 export function activate(view: View) {
+  view.following = false;
   const row = rows(view)[view.cursor];
   if (!row) return;
   if (row.agent) {
@@ -414,7 +467,8 @@ function visible<T>(view: View, content: T[], height: number, cursor: boolean): 
 }
 
 function usage(view: View) {
-  return view.ultra ? "Up to " + view.maxAgents + " read-only calls" : "One read-only call";
+  return (view.page === "compose" ? parallelQuestion(view) : view.ultra)
+    ? "Up to " + view.maxAgents + " read-only calls" : "One read-only call";
 }
 
 function firstRun(view: View, size: number, height: number): Line[] {
@@ -518,6 +572,8 @@ function details(view: View, size: number, row?: Row): Line[] {
         record.error ??
         (record.status === "running" ? "Waiting for the final result…" : "No result."),
     );
+    if (record.usage && (record.usage.input || record.usage.output))
+      add(record.status === "running" ? "Prior tokens" : "Run tokens", formatUsage(record.usage));
     add("Input", record.args);
     add("Run", record.runId);
     add("Working directory", record.cwd);
@@ -531,6 +587,7 @@ function details(view: View, size: number, row?: Row): Line[] {
     out.push(...wrap(a.label, size).map((s) => line(ink(s, "normal", true))));
     const info = [a.phase, a.backend, a.model].filter(Boolean).join("  ·  ");
     out.push(...wrap(info, size).map((s) => line(ink(s, "muted"))));
+    if (a.usage) out.push(...wrap(formatUsage(a.usage), size).map((s) => line(ink(s, "muted"))));
     add("Error", a.error, "warn");
     add("Recent activity", (preview ? view.activity.slice(-3) : view.activity).join("\n"));
     add("Response", a.result);
@@ -558,13 +615,14 @@ function tree(view: View, all: Row[], size: number, height: number): Line[] {
   const result: Line[] = [];
   if (height > 1) {
     const { done, total } = progress(snap.agents);
-    const filter = "Filter " + stateLabel(view.filter);
+    const filter = view.following ? "Following" : "Filter " + stateLabel(view.filter);
     const phases = snap.phases.length + (snap.phases.length === 1 ? " phase" : " phases");
     const ratio = done + "/" + total;
     const count = ratio + (total === 1 ? " agent" : " agents");
     const summary =
       [phases + "  ·  " + count, count, ratio].find((s) => s.length + filter.length + 2 <= size) ?? ratio;
-    result.push(line(ink(summary, "muted"), ink(filter, view.filter === "all" ? "muted" : "warn")));
+    const filterTone = view.following ? "success" : view.filter === "all" ? "muted" : "warn";
+    result.push(line(ink(summary, "muted"), ink(filter, filterTone)));
   }
   if (!all.length) {
     const message =
@@ -640,6 +698,8 @@ function help(size: number): Line[] {
   out.push(line(ink("Navigation", "accent", true)));
   entry("↑ ↓  or j k", "Select or scroll");
   entry("Enter / →", "Open a run, fold a phase or inspect an agent");
+  entry("[ / ]", "In the tree, jump to the previous / next phase");
+  entry("a", "Follow the newest running agent. Move to stop following.");
   entry("[ / ]", "In details, show the previous / next agent visible in the tree");
   entry("Esc / ←", "Back");
   entry("PgUp / PgDn", "Scroll one page");
@@ -656,6 +716,7 @@ function help(size: number): Line[] {
   entry("n", "Ask a read-only project question");
   entry("Tab", "In the question editor, switch between regular work and design decisions");
   entry("F8", "In Ultracode, cycle the call limit for a question (" + agentLimits.join(" / ") + ")");
+  entry("F9", "Cycle the project plan size. The call limit still applies.");
   entry("d", "Start the offline demo");
   entry("F6 / q", "Close the panel. Active runs continue.");
   return out;
@@ -663,11 +724,12 @@ function help(size: number): Line[] {
 
 function compose(view: View, size: number, height: number): Line[] {
   const out: Line[] = [];
+  const ultra = parallelQuestion(view);
   if (height >= 5 && size >= 52) {
     out.push(
       line(
         ink(
-          view.ultra ? "Ultracode  ·  Plan, investigate, verify and synthesize" : "Direct  ·  One Codex agent",
+          ultra ? "Ultracode  ·  Plan, investigate, verify and synthesize" : "Direct  ·  One Codex agent",
           "success",
           true,
         ),
@@ -681,7 +743,7 @@ function compose(view: View, size: number, height: number): Line[] {
         ink(
           view.design
             ? "Design & decisions  ·  Astra 6.3 xhigh"
-            : view.ultra
+            : ultra
               ? "Sol 6.2 high  ·  Astra 6.3 xhigh for decisions"
               : "Regular work  ·  Sol 6.2 high",
           "accent",
@@ -714,8 +776,11 @@ function shortcuts(view: View, size: number, selected?: Row): string[] {
     const nav = view.history.length ? ["↑↓ Select", "↵ Open"] : [];
     return [...nav, ...save, "n Ask", "d Demo", "? Help", "q Close"];
   }
-  if (view.page === "compose")
-    return ["Enter Review", "Tab Role", "F7 Mode", ...(view.ultra ? ["F8 Limit"] : []), "Esc Discard"];
+  if (view.page === "compose") {
+    const options = parallelQuestion(view) ? ["F8 Limit", "F9 Size"] : [];
+    if (size < 32) return ["↵ Review", "Tab Role", "F7 Mode", ...options, "Esc Back"];
+    return ["Enter Review", "Tab Role", "F7 Mode", ...options, "Esc Discard"];
+  }
   const agent = canControlAgent(view, selected?.agent) ? ["x Stop agent", "r Restart agent"] : [];
   if (view.page === "tree" && record) {
     const action = runAction(view, selected?.agent);
@@ -734,6 +799,8 @@ function shortcuts(view: View, size: number, selected?: Row): string[] {
     return [
       ...(selected ? ["↑↓ Select", open] : []),
       ...actions,
+      ...(record.status === "running" ? [view.following ? "a Unfollow" : "a Follow"] : []),
+      ...(size >= 64 && view.snapshot!.phases.length > 1 ? ["[] Phase"] : []),
       "o Output",
       "l Logs",
       "f Filter",
@@ -775,7 +842,7 @@ function footer(view: View, size: number, status: Line, rule: Line, selected?: R
     const prompts = {
       cancel: "Cancel entire run?",
       resume: "Resume entire run with cached results?",
-      launch: view.ultra ? "Send task with up to " + view.maxAgents + " calls?" : "Send this task to Codex?",
+      launch: parallelQuestion(view) ? "Send task with up to " + view.maxAgents + " calls?" : "Send this task to Codex?",
     };
     const action = view.confirm;
     const question =
@@ -812,9 +879,11 @@ function runNotice(view: View): Line | undefined {
 function heading(view: View, size: number, rule: Line): Line[] {
   const title = ink("Codex  /  Workflows", "accent", true);
   const manual = process.env.CODEX_ULTRA_MANUAL && size > 54 ? " · manual ask" : "";
+  const keyword = view.page === "compose" && !view.ultra && parallelQuestion(view);
+  const scope = keyword ? "keyword" : view.session ? "session" : "";
   const mode = ink(
-    (view.ultra ? "Ultracode ON" : "Ultracode OFF") + manual,
-    view.ultra ? "success" : "muted",
+    (view.ultra || keyword ? "Ultracode ON" : "Ultracode OFF") + (scope && size >= 54 ? " · " + scope : manual),
+    view.ultra || keyword ? "success" : "muted",
     true,
   );
   const toggle = view.page !== "compose" && !view.confirm && !view.save;
@@ -850,8 +919,12 @@ export function frame(view: View, columns: number, height: number, color: boolea
     const run = view.history[view.cursor];
     if (run) status = line(ink(run.runId, "muted"), ink(view.cursor + 1 + " of " + view.history.length, "muted"));
   } else if (page === "compose") {
-    const limit = view.ultra && (room < 6 || size < 52) ? view.maxAgents + " calls max" : "";
-    top.push(line(ink("Ask about " + project, "normal", true), ink(limit, "success")));
+    const compact = room < 6 || size < 52;
+    const limit = parallelQuestion(view)
+      ? (compact ? view.planSize + " · " + view.maxAgents + " max" : "Plan size · " + view.planSize)
+      : "";
+    const title = size - width(limit) > 12 ? "Ask about " + project : size - width(limit) >= 4 ? "Ask" : "";
+    top.push(line(ink(title, "normal", true), ink(limit, "success")));
     items = compose(view, size, room);
   } else {
     if (page === "help") top.push(line(ink("Keyboard shortcuts", "normal", true)));

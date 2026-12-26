@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import type { RunFlags } from "./cli/commands.js";
 import { workflowDataDir } from "./paths.js";
-import { builtInCommand, modeCommand } from "./cli/ultracode.js";
+import { builtInCommand, modeCommand, PLAN_SIZES } from "./cli/ultracode.js";
 
 const OPTIONS = {
   user: { type: "boolean" },
@@ -60,6 +60,9 @@ Usage:
   codex-workflow tui [runId]               Live terminal dashboard and run history
   codex-workflow demo [--json]             Offline demo with five simulated agents
   codex-workflow ultracode [on|off|status|toggle]   Set automatic planning for this project
+  codex-workflow ultracode session on|off|toggle    Override only this launcher session
+  codex-workflow ultracode keyword on|off           Allow one-turn keyword activation
+  codex-workflow ultracode size <size>              Save the project planning guideline
   codex-workflow ask [--mode direct|ultra] [--tui] -- "task"
                                            Ask one read-only agent or run a verified parallel workflow
   codex-workflow pause|continue|cancel <runId>     Control a live run (pause holds new calls)
@@ -203,7 +206,7 @@ async function main(): Promise<number> {
   }
 
   const flags = values as RunFlags & { short?: boolean };
-  if (values.size !== undefined && (command !== "ask" || !["small", "medium", "large", "unrestricted"].includes(values.size))) {
+  if (values.size !== undefined && (command !== "ask" || !PLAN_SIZES.some(size => size === values.size))) {
     console.error("Use ask --size small|medium|large|unrestricted.");
     return 2;
   }
@@ -303,7 +306,7 @@ async function main(): Promise<number> {
     console.error("Use ask with --mode direct|ultra or --design.");
     return 2;
   }
-  if (command === "ultracode") return modeCommand(target, flags);
+  if (command === "ultracode") return modeCommand(target, flags, positionals.length > 2 ? positionals.slice(2).join(" ") : undefined);
   if (command === "pause" || command === "continue" || command === "cancel") {
     if (!target) {
       console.error("Provide the run ID from codex-workflow runs.");

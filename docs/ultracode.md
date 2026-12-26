@@ -38,12 +38,35 @@ Routine investigation uses GPT-6.2-Sol at high effort. Planning, design and deci
 
 `--max-agents` is the hard cap for a parallel question, from 4 to 64, with a default of 6. The plan reserves one call each for planning, verification and synthesis. The default concurrency for questions is 3.
 
+## Routing and review
+
+Use `codex-ultra --effort ultracode` or `codex-ultra --ultracode` to start with a temporary override.
+The setting belongs to that launcher and its project. A separate launcher can use another setting.
+Within the launch, `codex-workflow ultracode session on|off|toggle` changes only that override.
+Setting the project mode explicitly or pressing F7 clears the current override and uses the new
+project default. The status JSON reports the effective state, session flag, keyword preference and size.
+
+A standalone word `ultracode` in an `ask` task or panel question activates parallel work for that
+question only. It also matches a mention in prose. Use `--mode direct` to override it or
+`codex-workflow ultracode keyword off` to disable it for the project. Restore it with `keyword on`.
+Use `codex-workflow ultracode size large` to save a planning guideline. An explicit `ask --size`
+wins. Size does not raise the hard call limit.
+
+For wide plans, independent reviewers examine batches targeting five reports each, within the call
+limit. Each can request a follow-up for its own batch. Follow-ups run concurrently and a further
+review checks new evidence if capacity allows. The workflow reserves a final synthesis call
+and flags missing reports, unreviewed findings and unchecked repairs.
+
 ## Panel and controls
 
 Open `codex-workflow tui [RUN_ID]` in a terminal. The optional `codex-ultra` launcher adds a project-scoped panel and status bar through a private tmux session. Use `codex-ultra -C /path/to/project` to launch in a specific project. The launcher uses `~/.codex/codex-ultra.config.toml` when it is installed and you did not select a profile. Automatic routing is guided by instructions to the interactive agent. Sessions with custom developer instructions use explicit skill or CLI requests.
 
 | Key | Action |
 | --- | --- |
+| **F10** | Toggle this launch only, outside the panel. |
+| **F9** | Cycle the saved plan size in the parallel question editor. |
+| **a** | Follow the newest running agent in the tree. Manual navigation stops following. |
+| **[** and **]** | Jump to the previous or next phase in the tree, or switch agents in details. |
 | **F6** | Open the panel from the launcher or close the panel. Active runs continue. |
 | **F7** or **u** | Toggle Ultracode for this project. Use F7 in the question editor or launcher. |
 | **n**, **Tab**, **F8**, **Enter** | Open the question editor, switch the question between regular and design work, cycle the Ultracode call limit through 6, 12, 24 and 64, then review the question before launching. Confirm with **y**. |
@@ -128,7 +151,9 @@ The board and queue belong to the project and last between runs. A claim expires
 codex mcp add codex-workflow -- "$HOME/.local/bin/codex-workflow" mcp
 ```
 
-This lets Codex start, watch and stop workflows, and use the board, without shell commands. By default agents are read-only, only workflows from your home folder can start, and four can run at once. `--allow-scripts` also accepts inline and project scripts. `--allow-write` uses the project's own provider config. Scripts and config files are local code, so either flag gives the client the same access to your machine that you have. `--allow-checks` lets a completed task run its check command, with your environment variables. The end of a failed check's output is saved on the board, where agents can read it. Workflow agents never receive this server, so they cannot start more workflows.
+While a run is active, `workflow_status` lists active agent indices, labels and phases. Use `control_workflow` with `runId` and `pause` or `continue` as the action. For `stop-agent` and `restart-agent`, include the agent index.
+
+The MCP `ask` tool also accepts `size`, `design` and `concurrency` (1–64). This lets Codex start, watch and stop workflows, and use the board, without shell commands. By default agents are read-only, only workflows from your home folder can start, and four can run at once. `--allow-scripts` also accepts inline and project scripts. `--allow-write` uses the project's own provider config. Scripts and config files are local code, so either flag gives the client the same access to your machine that you have. `--allow-checks` lets a completed task run its check command, with your environment variables. The end of a failed check's output is saved on the board, where agents can read it. Workflow agents never receive this server, so they cannot start more workflows.
 
 ## Compare context methods
 
@@ -151,3 +176,18 @@ The local Claude Code 2.1.353 executable's `.bun` section starts at decimal file
 | 101799336, 101865926 | Per-agent retry and skip |
 
 REA parsed a budget helper at offsets 107285017–107285266 under evidence ID `ev_a0b3230302468e5c54e8bd54da7b95a3292cb21502307215c656b4cc2dce98a5`. These observations are static clues. Runtime branch behavior remains unverified. The local Ultracode changes use independently written code.
+
+### Claude Code 2.1.358 comparison
+
+REA section-header evidence `ev_7440d2e38e58c07e93022b6e891cb278dfb026c61461fae5ec1ad009d4f7d064`
+identified the embedded Bun section. String inspection of that local executable found these
+decimal byte offsets. These clues guide the independently implemented behavior. They do not
+establish identical runtime behavior or comparative performance.
+
+| Offset | Observation | Codex implementation |
+| --- | --- | --- |
+| 105078623 | Per-turn keyword | Task parser and editor |
+| 105086043 | Session preference | Private launcher override |
+| 110046570 | Workflow history | F6 dashboard |
+| 112756622 | Planning sizes | Project defaults, CLI and F9 |
+| 113860180 | Batched verification | Parallel batch checks and repair review |

@@ -20,6 +20,7 @@ if [ "$saved_tty" != "$(stty -g)" ]; then
 fi
 `;
 const F7 = "\x1b[18~";
+const F9 = "\x1b[20~";
 const F6 = "\x1b[17~";
 const LEFT = "\x1b[D";
 const PAINT_START = "\x1b[H";
@@ -88,6 +89,11 @@ test("the built TUI handles keyboard input and restores its terminal", { timeout
   const modeOn = (frame: string) => /\bultracode\s+on\b/i.test(frame);
   await expectFrame("initial Ultracode state", modeOff);
   await expectFrame("F7 to enable Ultracode", modeOn, F7);
+  await expectFrame("the saved plan size", frame => /Plan size · medium/.test(frame), "n");
+  await expectFrame("F9 to cycle the plan size", frame => /Plan size · large/.test(frame), F9);
+  await expectFrame("return to history", frame => /Recent runs/.test(frame), "\x1b");
+  await expectFrame("the editor to retain the new size", frame => /Plan size · large/.test(frame), "n");
+  await expectFrame("leave the editor", frame => /Recent runs/.test(frame), "\x1b");
   await expectFrame("F7 to disable Ultracode", modeOff, F7);
 
   await expectFrame("ask confirmation", frame => frame.includes(TASK) && /\by\s*\/\s*n\b/i.test(frame), `n${TASK}\r`);

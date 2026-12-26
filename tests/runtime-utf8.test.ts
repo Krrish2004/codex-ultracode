@@ -107,6 +107,27 @@ test("Bun IPC decodes fragmented UTF-8 stderr before retaining the failure tail 
   assert.equal(logs.map(line => line.replace(/^\[stderr\] /, "")).join(""), TEXT);
 });
 
+test("Bun IPC handles multiple complete and fragmented messages in one chunk", async (t) => {
+  const child = controlledChild();
+  const message = (value: unknown) => PREFIX + JSON.stringify(value) + "\n";
+  const first = message({ kind: "event", type: "log", payload: { message: TEXT } });
+  const result = message({ kind: "result", value: { text: TEXT } });
+  t.mock.method(childProcess, "spawn", (() => {
+    queueMicrotask(() => {
+      child.stdout.write(first.slice(0, 8));
+      child.stdout.write(first.slice(8) + "unframed output\n" + result.slice(0, 12));
+      child.stdout.write(result.slice(12));
+    });
+    return child.child;
+  }) as unknown as typeof childProcess.spawn);
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+
+  const output = await runWorkflow(SCRIPT, { runner: new ScriptedAgentRunner(() => "unused") });
+  assert.deepEqual(output.result, { text: TEXT });
+  assert.deepEqual(output.logs, [TEXT, "unframed output"]);
+});
+
 test("real Bun preserves Unicode across large agent requests, nested workflows and results", async () => {
   const large = TEXT.repeat(100000);
   const seen: unknown[] = [];

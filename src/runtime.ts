@@ -38,8 +38,8 @@ const MAX_REQUESTED_CONCURRENCY = 256;
 const WARM_UP_LIMIT_MS = 60_000;
 const DEFAULT_HANDOFF_CHARS = 2000;
 const DEFAULT_WORKFLOW_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
-/** Cap the parent-side partial-line accumulator for child stdout (a giant no-newline line OOMs us). */
-const MAX_CHILD_STDOUT_LINE_BYTES = 32 * 1024 * 1024;
+/** Bound the incomplete stdout line held while waiting for the workflow child's next chunk. */
+const MAX_CHILD_STDOUT_LINE_CHARS = 32 * 1024 * 1024;
 /** Keep only this much of the child's stderr tail for the failure message. */
 const MAX_CHILD_STDERR_TAIL_BYTES = 256 * 1024;
 
@@ -674,7 +674,7 @@ function bunRunnerSource(
   return `const IPC_PREFIX = ${JSON.stringify(IPC_PREFIX)};
 let nextRequestId = 1;
 const pendingRequests = new Map();
-let stdinBuffer = "";
+let stdinFragments = [];
 let sharedSpent = Number(process.env[${JSON.stringify(INITIAL_SPENT_ENV)}]);
 const tokenBudget = ${tokenBudget === undefined ? "null" : JSON.stringify(tokenBudget)};
 const args = ${args === undefined ? "undefined" : JSON.stringify(args)};
@@ -726,11 +726,17 @@ function makeChildError(errorInfo) {
 
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
-  stdinBuffer += chunk;
+  let start = 0;
   let index;
-  while ((index = stdinBuffer.indexOf("\\n")) >= 0) {
-    const line = stdinBuffer.slice(0, index);
-    stdinBuffer = stdinBuffer.slice(index + 1);
+  while ((index = chunk.indexOf("\\n", start)) >= 0) {
+    const fragment = chunk.slice(start, index);
+    start = index + 1;
+    let line = fragment;
+    if (stdinFragments.length > 0) {
+      stdinFragments.push(fragment);
+      line = stdinFragments.join("");
+      stdinFragments = [];
+    }
     if (!line.startsWith(IPC_PREFIX)) continue;
     const message = JSON.parse(line.slice(IPC_PREFIX.length));
     if (message.kind !== "response") continue;
@@ -741,6 +747,7 @@ process.stdin.on("data", (chunk) => {
     if (message.error) pending.reject(makeChildError(message.error));
     else pending.resolve(message.value);
   }
+  if (start < chunk.length) stdinFragments.push(chunk.slice(start));
 });
 
 console.log = (...values) => emitLog(values.join(" "));
@@ -905,7 +912,8 @@ async function runBunChild(runnerPath: string, options: BunChildOptions): Promis
 
   return new Promise<unknown>((resolve, reject) => {
     let settled = false;
-    let stdoutBuffer = "";
+    let stdoutFragments: string[] = [];
+    let stdoutLineLength = 0;
     let stderrBuffer = "";
     let pendingChildRequests = 0;
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -985,22 +993,33 @@ async function runBunChild(runnerPath: string, options: BunChildOptions): Promis
     child.stdout.on("data", (chunk: string) => {
       armIdleTimer();
       if (settled) return;
-      stdoutBuffer += chunk;
-      let index: number;
-      while ((index = stdoutBuffer.indexOf("\n")) >= 0) {
-        const line = stdoutBuffer.slice(0, index);
-        stdoutBuffer = stdoutBuffer.slice(index + 1);
+      // Scan each chunk once; concatenating every chunk with the incomplete line repeatedly copies it.
+      let start = 0;
+      while (start < chunk.length) {
+        const newline = chunk.indexOf("\n", start);
+        const end = newline === -1 ? chunk.length : newline;
+        const fragment = chunk.slice(start, end);
+        if (newline === -1) {
+          stdoutLineLength += fragment.length;
+          if (stdoutLineLength > MAX_CHILD_STDOUT_LINE_CHARS) {
+            settle(new WorkflowInputError(
+              `Bun workflow emitted over ${MAX_CHILD_STDOUT_LINE_CHARS} characters on one line without a newline; aborting to avoid unbounded memory growth.`,
+            ));
+          } else {
+            stdoutFragments.push(fragment);
+          }
+          return;
+        }
+        let line = fragment;
+        if (stdoutFragments.length > 0) {
+          stdoutFragments.push(fragment);
+          line = stdoutFragments.join("");
+          stdoutFragments = [];
+        }
+        stdoutLineLength = 0;
         handleChildStdoutLine(child, line, options, settle, requestHooks);
         if (settled) return;
-      }
-      // Bound the partial-line accumulator: the child runs unrestricted user code, so a single giant
-      // no-newline line would OOM the parent. (The backend runners bound theirs; the workflow child did not.)
-      if (stdoutBuffer.length > MAX_CHILD_STDOUT_LINE_BYTES) {
-        settle(
-          new WorkflowInputError(
-            `Bun workflow emitted over ${MAX_CHILD_STDOUT_LINE_BYTES} bytes on one line without a newline; aborting to avoid unbounded memory growth.`,
-          ),
-        );
+        start = newline + 1;
       }
     });
 

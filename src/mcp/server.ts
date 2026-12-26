@@ -6,9 +6,10 @@ import { fileURLToPath } from "node:url";
 import { atomicWriteFile } from "../atomic-file.js";
 import { Board, boardPath } from "../board.js";
 import { extractTokenBudget, parseTokenBudget } from "../budget.js";
-import { controlRun } from "../cli/control.js";
+import { SnapshotReader } from "../cli/snapshot.js";
+import { controlAgent, controlRun } from "../cli/control.js";
 import { launchDetached, RUN_ID, waitForRun, type DetachedRun } from "../cli/detach.js";
-import { projectRoot } from "../cli/ultracode.js";
+import { PLAN_SIZES, projectRoot } from "../cli/ultracode.js";
 import { defaultWorkflowDirs, USER_WORKFLOWS_ONLY_ENV } from "../controller.js";
 import { WorkflowInputError } from "../errors.js";
 import { parseWorkflowScript } from "../parser.js";
@@ -54,6 +55,7 @@ export class WorkflowMcpServer {
   private boardInstance: Board | undefined;
   private readonly started = new Set<string>();
   private starting = 0;
+  private readonly snapshots = new SnapshotReader(workflowDataDir());
 
   constructor(private readonly options: McpOptions) {
     this.root = projectRoot(options.cwd);
@@ -116,7 +118,14 @@ export class WorkflowMcpServer {
     return {
       ask: {
         description: "Start a read-only investigation in the background. Returns a run ID at once.",
-        properties: { task: string("What to find out"), parallel: { type: "boolean", description: "Use several agents and a verifier (default true)" }, ...limits },
+        properties: {
+          task: string("What to find out"),
+          parallel: { type: "boolean", description: "Use several agents and a verifier (default true)" },
+          size: { type: "string", enum: PLAN_SIZES, description: "Advisory plan size" },
+          design: { type: "boolean", description: "Use design-oriented planning and review" },
+          concurrency: integer("Maximum concurrent calls", 1, 64),
+          ...limits,
+        },
         required: ["task"],
         run: (args) => this.ask(args),
       },
@@ -137,6 +146,26 @@ export class WorkflowMcpServer {
         properties: { runId: string("Run ID"), waitSeconds: integer("Wait this long for it to finish", 0, MAX_WAIT_SECONDS) },
         required: ["runId"], readOnly: true,
         run: (args) => this.status(args),
+      },
+      control_workflow: {
+        description: "Pause or continue dispatch, or stop or restart one active agent by index in this project.",
+        properties: {
+          runId: string("Run ID"),
+          action: { type: "string", enum: ["pause", "continue", "stop-agent", "restart-agent"] },
+          index: integer("Agent index from workflow_status, only for agent actions", 1, Number.MAX_SAFE_INTEGER),
+        },
+        required: ["runId", "action"],
+        run: async ({ runId: id, action, index }) => {
+          const runId = await this.ownRun(id);
+          if (action === "pause" || action === "continue") {
+            if (index !== undefined) throw new WorkflowInputError("Omit index for run controls");
+            return { runId, state: await controlRun(workflowDataDir(), runId, action) };
+          }
+          if (action !== "stop-agent" && action !== "restart-agent") throw new WorkflowInputError("Unknown control action");
+          if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 1) throw new WorkflowInputError("Provide a positive agent index");
+          await controlAgent(workflowDataDir(), runId, index, action === "stop-agent" ? "stop" : "restart");
+          return { runId, index, action, accepted: true };
+        },
       },
       cancel_workflow: {
         description: "Cancel a running workflow in this project.", properties: { runId: string("Run ID") }, required: ["runId"],
@@ -197,7 +226,17 @@ export class WorkflowMcpServer {
   private async ask(args: Record<string, unknown>): Promise<unknown> {
     if (typeof args.task !== "string" || !args.task.trim()) throw new WorkflowInputError("task is required");
     const { task, budget } = extractTokenBudget(args.task);
-    return this.start(["ask", "--mode", args.parallel === false ? "direct" : "ultra", ...this.limitFlags(args, budget), "--", task]);
+    if (args.size !== undefined && !PLAN_SIZES.some(size => size === args.size)) throw new WorkflowInputError("Invalid plan size");
+    if (args.concurrency !== undefined && !(Number.isInteger(args.concurrency) && Number(args.concurrency) >= 1 && Number(args.concurrency) <= 64)) {
+      throw new WorkflowInputError("concurrency must be an integer from 1 to 64");
+    }
+    return this.start([
+      "ask", "--mode", args.parallel === false ? "direct" : "ultra",
+      ...(args.design === true ? ["--design"] : []),
+      ...(args.size ? ["--size=" + args.size] : []),
+      ...(args.concurrency ? ["--concurrency=" + args.concurrency] : []),
+      ...this.limitFlags(args, budget), "--", task,
+    ]);
   }
 
   private async runWorkflow(args: Record<string, unknown>): Promise<unknown> {
@@ -255,6 +294,7 @@ export class WorkflowMcpServer {
   private async ownRun(value: unknown): Promise<string> {
     const { record } = typeof value === "string" && RUN_ID.test(value) ? await waitForRun(value, { timeoutMs: 0 }) : { record: undefined };
     if (!record?.cwd || projectRoot(record.cwd) !== this.root) throw new WorkflowInputError("no such run in this project");
+    if (record.runId !== value) throw new WorkflowInputError("Mismatched run ID");
     return record.runId;
   }
 
@@ -262,9 +302,15 @@ export class WorkflowMcpServer {
     const runId = await this.ownRun(args.runId);
     const wait = Math.min(MAX_WAIT_SECONDS, Math.max(0, Number(args.waitSeconds ?? 0) || 0));
     const { record, state } = await waitForRun(runId, { timeoutMs: wait * 1000 });
+    const live = state === "running" ? await this.snapshots.load(runId) : undefined;
+    const active = live?.agents.filter(agent => agent.state === "started");
     const text = record?.result === undefined ? undefined : typeof record.result === "string" ? record.result : JSON.stringify(record.result);
     return {
-      runId, state, name: record?.name, agents: record?.agentCount, usage: record?.usage, failures: record?.failures, error: record?.error,
+      ...(active && {
+        activeCount: active.length,
+        active: active.slice(0, 256).map(({ index, label, phase }) => ({ index, label: label.slice(0, 160), phase: phase.slice(0, 100) })),
+      }),
+      runId, state, name: record?.name, agents: live?.agents.length ?? record?.agentCount, usage: record?.usage, failures: record?.failures, error: record?.error,
       ...(text !== undefined ? { result: text.slice(0, MAX_RESULT_CHARS) } : {}),
       ...(text !== undefined && text.length > MAX_RESULT_CHARS ? { truncated: `Full result: codex-workflow show ${runId} --json` } : {}),
     };

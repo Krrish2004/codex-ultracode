@@ -5,13 +5,13 @@
   "description": "Claude Code-compatible dynamic workflows on OpenAI Codex, with a live visual run viewer.",
   "license": "MIT",
   "author": "six-ddc",
-  "homepage": "https://github.com/six-ddc/codex-dynamic-workflows#readme",
+  "homepage": "https://github.com/Krrish2004/codex-ultracode#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/six-ddc/codex-dynamic-workflows.git"
+    "url": "git+https://github.com/Krrish2004/codex-ultracode.git"
   },
   "bugs": {
-    "url": "https://github.com/six-ddc/codex-dynamic-workflows/issues"
+    "url": "https://github.com/Krrish2004/codex-ultracode/issues"
   },
   "keywords": [
     "codex",

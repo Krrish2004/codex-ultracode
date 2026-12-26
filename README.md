@@ -1,4 +1,4 @@
-# codex-dynamic-workflows
+# Codex Ultracode
 
 Run **Claude Code-style dynamic workflows** from the command line, backed by **OpenAI Codex**,
 **Gemini CLI**, or **pi** (the pi-coding-agent harness, which also reaches any OpenAI/Anthropic-
@@ -20,6 +20,11 @@ codex-workflow run examples/deep-research.js --config examples/codex-workflow.co
 The CLI binary is named `codex-workflow`.
 
 ## Use Ultracode
+
+Launch with `codex-ultra --effort ultracode` to enable parallel planning for one session.
+Use **F10** to switch the session, **F7** to set the project default and **F6** to see live runs.
+In the panel, **a** follows active agents, **[** and **]** move between phases, and **F9**
+changes the planning guideline in the question editor.
 
 Start a new session with `codex-ultra`. At an empty Codex prompt, type `/ultracode` and press
 **Space** to insert `$ultracode`, then type your task and press **Enter**. In a regular Codex chat
@@ -60,7 +65,7 @@ with its local authentication, or pi with a configured OpenAI- or Anthropic-comp
 
 ## Requirements
 
-- **Node 20+** (uses `node:util` `parseArgs`, `AbortSignal.any`).
+- **Node 22.13+** (uses `node:util` `parseArgs`, `AbortSignal.any`).
 - **[Bun](https://bun.sh)** — workflow scripts execute in a Bun child process.
 - A **[provider config](#provider-config)** for every `run` (`validate`/`list` need none), plus the CLI
   for each backend the config uses:
@@ -404,9 +409,16 @@ RUN_PI_CLI_LIVE=1 PI_CLI_BASE_URL=https://api.deepseek.com PI_CLI_API_KEY=sk-...
 `test:deepresearch` runs the vendored `deep-research` workflow (`examples/deep-research.js`) against a
 stubbed runner. (Override the path with `DEEP_RESEARCH_WORKFLOW_PATH`.)
 
-## Not included (yet)
+## Codex integration
 
-- MCP server / in-Codex tool registration (this is a standalone CLI by design).
+Register the local server with `codex mcp add codex-workflow -- codex-workflow mcp` after installing the CLI.
+See [MCP permissions and controls](docs/ultracode.md#use-it-over-mcp).
+
+Based on [six-ddc/codex-dynamic-workflows](https://github.com/six-ddc/codex-dynamic-workflows) under the MIT license.
+
+## Limitations
+
+
 - Remote/cloud workflows; a long-running background daemon.
 - Claude built-in agent **tool bundles** behind `agentType` — the backends receive `agentType` as a
   prompt role directive (the model adopts the role) but cannot load a per-agent tool set.

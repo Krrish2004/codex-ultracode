@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
-import { readFile, readdir } from "node:fs/promises";
+import { existsSync, realpathSync, readFileSync } from "node:fs";
+import { readFile, readdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { atomicWriteFile } from "../atomic-file.js";
@@ -21,28 +21,94 @@ export function projectRoot(cwd: string): string {
   }
 }
 
+export const PLAN_SIZES = ["small", "medium", "large", "unrestricted"] as const;
+export type PlanSize = (typeof PLAN_SIZES)[number];
+
+export function hasUltracodeKeyword(task: string): boolean {
+  return /\bultracode\b/i.test(task);
+}
+
+interface Preferences {
+  enabled: boolean;
+  size: PlanSize;
+  keyword: boolean;
+}
+
+async function readMode(file: string, root: string) {
+  try {
+    const data = JSON.parse(await readFile(file, "utf8"));
+    return data?.project === root ? data : undefined;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw err;
+  }
+}
+
 export class ProjectMode {
   readonly root: string;
   private readonly file: string;
+  private readonly session: string | undefined;
+
   constructor(dataDir: string, cwd: string) {
     this.root = projectRoot(cwd);
     const key = createHash("sha256").update(this.root).digest("hex");
     this.file = path.join(dataDir, "modes", key + ".json");
-  }
-
-  async read(): Promise<boolean> {
-    try {
-      const data = JSON.parse(await readFile(this.file, "utf8"));
-      return data?.project === this.root && data.enabled === true;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
-      throw err;
+    const runtime = process.env.CODEX_ULTRA_RUNTIME;
+    if (runtime && existsSync(path.join(runtime, "project")) &&
+        projectRoot(readFileSync(path.join(runtime, "project"), "utf8")) === this.root) {
+      this.session = path.join(runtime, "mode.json");
     }
   }
 
-  async change(action: "on" | "off" | "toggle"): Promise<boolean> {
-    const enabled = action === "toggle" ? !(await this.read()) : action === "on";
-    await atomicWriteFile(this.file, JSON.stringify({ project: this.root, enabled }) + "\n");
+  private async defaults(): Promise<Preferences> {
+    const [data, sizing, trigger] = await Promise.all([
+      readMode(this.file, this.root),
+      readMode(this.file + ".size", this.root),
+      readMode(this.file + ".keyword", this.root),
+    ]);
+    return {
+      enabled: data?.enabled === true,
+      size: PLAN_SIZES.includes(sizing?.size) ? sizing.size : "medium",
+      keyword: trigger?.keyword !== false,
+    };
+  }
+
+  async settings() {
+    const [saved, local] = await Promise.all([
+      this.defaults(), this.session ? readMode(this.session, this.root) : undefined,
+    ]);
+    const session = typeof local?.enabled === "boolean";
+    return { ...saved, enabled: session ? Boolean(local.enabled) : saved.enabled, session };
+  }
+
+  async read(): Promise<boolean> {
+    return (await this.settings()).enabled;
+  }
+
+  // Concurrent launcher and panel edits must not overwrite unrelated preferences.
+  private write(file: string, patch: Partial<Preferences>): Promise<void> {
+    return atomicWriteFile(file, JSON.stringify({ project: this.root, ...patch }) + "\n");
+  }
+
+  setSize(size: PlanSize): Promise<void> {
+    return this.write(this.file + ".size", { size });
+  }
+
+  setKeyword(keyword: boolean): Promise<void> {
+    return this.write(this.file + ".keyword", { keyword });
+  }
+
+  async change(action: "on" | "off" | "toggle", sessionOnly = false): Promise<boolean> {
+    const enabled = action === "toggle"
+      ? !(sessionOnly ? await this.read() : (await this.defaults()).enabled)
+      : action === "on";
+    if (sessionOnly) {
+      if (!this.session) throw new Error("Session mode requires the codex-ultra launcher.");
+      await atomicWriteFile(this.session, JSON.stringify({ project: this.root, enabled }) + "\n");
+    } else {
+      await this.write(this.file, { enabled });
+      if (this.session) await rm(this.session, { force: true });
+    }
     return enabled;
   }
 }
@@ -79,23 +145,33 @@ async function projectProgress(project: string): Promise<string> {
 export async function modeCommand(
   action = "status",
   flags: RunFlags & { short?: boolean; progress?: boolean },
+  value?: string,
 ): Promise<number> {
-  if (action !== "on" && action !== "off" && action !== "toggle" && action !== "status") {
-    process.stderr.write("Usage: codex-workflow ultracode [on|off|toggle|status]\n");
+  const mode = new ProjectMode(workflowDataDir(), flags.cwd ?? process.cwd());
+  if (action === "size" && PLAN_SIZES.includes(value as PlanSize)) {
+    await mode.setSize(value as PlanSize);
+  } else if (action === "keyword" && (value === "on" || value === "off")) {
+    await mode.setKeyword(value === "on");
+  } else if (action === "session" && (value === "on" || value === "off" || value === "toggle")) {
+    await mode.change(value, true);
+  } else if (!value && (action === "on" || action === "off" || action === "toggle")) {
+    await mode.change(action);
+  } else if (action !== "status" || value !== undefined) {
+    console.error("Usage: codex-workflow ultracode [on|off|toggle|status|session on|off|toggle|keyword on|off|size small|medium|large|unrestricted]");
     return 2;
   }
-  const mode = new ProjectMode(workflowDataDir(), flags.cwd ?? process.cwd());
-  const enabled = action === "status" ? await mode.read() : await mode.change(action);
+  const settings = await mode.settings();
+  const { enabled, size, keyword, session } = settings;
   const label = enabled ? "ON" : "OFF";
-  if (flags.json) console.log(JSON.stringify({ enabled, project: mode.root }));
-  else if (flags.short) console.log(label + (flags.progress ? await projectProgress(mode.root) : ""));
+  if (flags.json) console.log(JSON.stringify({ ...settings, project: mode.root }));
+  else if (flags.short) console.log(label + (flags.progress ? (session ? " · session" : "") + " · " + size + await projectProgress(mode.root) : ""));
   else
     console.log(
       "Ultracode " +
         label +
         " · " +
         mode.root +
-        "\n" +
+        ` · ${session ? "session" : "project"} · ${size} · keyword ${keyword ? "on" : "off"}\n` +
         (enabled
           ? "Ask uses up to six read-only agents by default. Use ask --mode direct for one agent."
           : "Ask uses one read-only agent by default. Use ask --mode ultra for a parallel workflow."),
@@ -114,11 +190,12 @@ export async function builtInCommand(action: "ask" | "demo", task: string, flags
     return 2;
   }
   const base = fileURLToPath(new URL("../../workflows/", import.meta.url));
+  const settings = await new ProjectMode(workflowDataDir(), flags.cwd ?? process.cwd()).settings();
   const ultra =
     demo ||
     (flags.mode
       ? flags.mode === "ultra"
-      : await new ProjectMode(workflowDataDir(), flags.cwd ?? process.cwd()).read());
+      : settings.enabled || (settings.keyword && hasUltracodeKeyword(task)));
   if (demo) process.env.CODEX_WORKFLOW_FAKE_AGENT = "1";
   const maxAgents = Number(flags["max-agents"] ?? 6);
   if (!demo && ultra && !isUltracodeAgentLimit(maxAgents)) {
@@ -140,6 +217,6 @@ export async function builtInCommand(action: "ask" | "demo", task: string, flags
     ...flags,
     "no-web": flags["no-web"] ?? !flags.open,
     config: path.join(base, "readonly.config.mjs"),
-    args: JSON.stringify({ task: request.task, ultra, design: !!flags.design, maxAgents, size:flags.size ?? "medium" }),
+    args: JSON.stringify({ task: request.task, ultra, design: !!flags.design, maxAgents, size: flags.size ?? settings.size }),
   });
 }

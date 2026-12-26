@@ -33,6 +33,8 @@ test("the launcher preserves developer instructions from the active config and C
     });
     assert.equal(result.status, 0, result.stderr + result.stdout);
     const argv = (await readFile(path.join(dir, "arguments"), "utf8")).split("\n").filter(Boolean);
+    assert.equal(argv.shift(), "-c");
+    assert.match(argv.shift()!, /^shell_environment_policy.set.CODEX_ULTRA_RUNTIME="\/tmp\/codex-ultra\.[a-zA-Z0-9]+"$/);
     if (installed) return argv;
     const idx = argv.indexOf('model="gpt-6.2-sol"') - 1;
     assert.ok(idx >= 0);
@@ -49,6 +51,7 @@ test("the launcher preserves developer instructions from the active config and C
     await writeFile(path.join(dir, "work.config.toml"), 'developer_instructions = "custom profile"\n');
     assert.deepEqual(await run("--profile=work"), ["--profile=work"]);
     assert.deepEqual(await run("-p work"), ["-p", "work"]);
+    assert.deepEqual(await run("-C . --effort ultracode -- --ultracode").then(args => args.slice(-4)), ["-C", ".", "--", "--ultracode"]);
     const literal = await run("'Explain developer_instructions=custom'");
     assert.equal(literal[0], "-c");
     assert.equal(literal[2], "Explain developer_instructions=custom");

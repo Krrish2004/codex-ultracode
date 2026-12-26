@@ -56,3 +56,29 @@ test("the same question has one agent in direct mode and verified fan-out with U
   await assert.rejects(invoke("ask", "--json", "--tui", "Task"), /--tui/);
   await assert.rejects(invoke("ultracode", "overflow"), /on.*off/i);
 });
+
+test("launcher scope, keyword routing and advisory size stay independent", async (t) => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "ultra-settings-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const { writeFile } = await import("node:fs/promises");
+  await writeFile(path.join(cwd, "project"), cwd);
+  const invoke = async (session: boolean, ...args: string[]) => JSON.parse((await exec(process.execPath, [cli, "--json", ...args], {
+    cwd, env: { ...process.env, CODEX_WORKFLOW_HOME: cwd, CODEX_WORKFLOW_FAKE_AGENT: "1", CODEX_ULTRA_RUNTIME: session ? cwd : "" },
+  })).stdout);
+  const mode = (...args: string[]) => invoke(true, "ultracode", ...args);
+  assert.equal((await mode("session", "on")).session, true);
+  assert.equal((await invoke(false, "ultracode", "status")).enabled, false);
+  await Promise.all([mode("size", "large"), mode("keyword", "off")]);
+  assert.deepEqual(await mode("status"), { project: cwd, enabled: true, size: "large", keyword: false, session: true });
+  assert.equal((await mode("off")).session, false);
+  const task = "Trace ULTRACODE behavior";
+  assert.equal((await invoke(true, "ask", "--", task)).stats.agentCount, 1);
+  await mode("keyword", "on");
+  assert.equal((await invoke(true, "ask", "--", "ultracoder")).stats.agentCount, 1);
+  assert.equal((await invoke(true, "ask", "--mode", "direct", "--", task)).stats.agentCount, 1);
+  const run = await invoke(true, "ask", "--", task);
+  assert.ok(run.stats.agentCount > 1);
+  const record = JSON.parse(await readFile(path.join(cwd, "runs", run.runId + ".json"), "utf8"));
+  assert.equal(record.args.size, "large");
+  assert.equal((await mode("status")).enabled, false);
+});

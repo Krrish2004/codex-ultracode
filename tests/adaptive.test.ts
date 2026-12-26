@@ -228,7 +228,9 @@ test("adaptive synthesis requires evidence from investigation or repair", async 
     if (call.phase === "Synthesize") return "Use the receipt total";
     return null;
   });
-  assert.deepEqual(recovered.phases, ["Plan", "Find totals", "Verify", "Repair", "Synthesize"]);
+  assert.deepEqual(recovered.phases, ["Plan", "Find totals", "Verify", "Repair", "Recheck", "Synthesize"]);
+  assert.match(recovered.calls.find(call => call.phase === "Recheck")!.prompt, /receipt evidence/);
+  assert.match(recovered.result, /remains unverified/);
   assert.match(recovered.calls.at(-1)!.prompt, /receipt evidence/);
   assert.match(recovered.result, /Use the receipt total/);
 });

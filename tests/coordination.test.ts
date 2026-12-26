@@ -10,6 +10,7 @@ import { Board, boardPath } from "../src/board.js";
 import { extractTokenBudget, parseTokenBudget } from "../src/budget.js";
 import { runBench } from "../src/cli/bench.js";
 import { composeScript } from "../src/cli/compose.js";
+import { openControl } from "../src/cli/control.js";
 import { notifyFinished } from "../src/cli/detach.js";
 import { runWorkflow, ScriptedAgentRunner } from "../src/index.js";
 import { serveMcp, WorkflowMcpServer } from "../src/mcp/server.js";
@@ -165,8 +166,10 @@ test("MCP exposes safe defaults and widens them only by option", async (t) => {
     return error ? { error: error.message } : result.isError ? { error: result.content[0].text } : JSON.parse(result.content[0].text);
   };
   const safe = server();
-  assert.equal((await call(safe, "ask", { task: "--config evil +200k" })).runId, "wf_x");
+  assert.equal((await call(safe, "ask", { task: "--config evil +200k", size: "large", design: true, concurrency: 5 })).runId, "wf_x");
   assert.deepEqual(launched[0]!.args.slice(-3), ["--budget=200000", "--", "--config evil"]);
+  assert.deepEqual(launched[0]!.args.slice(3, 6), ["--design", "--size=large", "--concurrency=5"]);
+  assert.match((await call(safe, "ask", { task: "test", concurrency: 0 })).error, /concurrency/);
   assert.equal(launched[0]!.env.CODEX_WORKFLOW_BOARD_CHECKS, "0");
   assert.ok(!(await call(safe, "list_workflows")).some((item: any) => item.name === "local"));
   assert.match((await call(safe, "run_workflow", { name: "local" })).error, /no workflow named/);
@@ -227,4 +230,26 @@ test("the CLI manages the board and task queue", async (t) => {
   assert.equal((await run("tasks", "complete", token)).task.status, "done");
   assert.equal((await run("tasks"))[0].ready, true);
   assert.ok(boardPath(data, cwd).startsWith(path.join(data, "boards")));
+});
+
+test("MCP dispatch controls use project ownership and acknowledge the actual scheduler", { skip: process.platform === "win32" }, async t => {
+  const data = await home(t), cwd = await dir(t), other = await dir(t);
+  const runId = "wf_control";
+  await mkdir(path.join(data, "runs"), { recursive: true });
+  const record = path.join(data, "runs", runId + ".json");
+  const control = await openControl(data, runId, () => assert.fail("unexpected cancellation"));
+  t.after(() => control.close());
+  const server = new WorkflowMcpServer({ cwd, version: "1" });
+  t.after(() => server.close());
+  const send = async (action: string) => {
+    const reply = await server.handle({ jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "control_workflow", arguments: { runId, action } } }) as any;
+    return reply.result.content[0].text;
+  };
+  await writeFile(record, JSON.stringify({ runId, cwd: other, status: "running" }));
+  assert.match(await send("pause"), /no such run/);
+  await writeFile(record, JSON.stringify({ runId, cwd, status: "running" }));
+  assert.equal(JSON.parse(await send("pause")).state, "paused");
+  assert.match(await send("stop-agent"), /positive agent index/);
+  assert.equal(JSON.parse(await send("continue")).state, "running");
 });

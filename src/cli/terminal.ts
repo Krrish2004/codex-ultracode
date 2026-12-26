@@ -9,7 +9,7 @@ import { workflowDataDir } from "../paths.js";
 import { controlAgent, controlRun, type ControlState } from "./control.js";
 import { ActivityReader } from "./activity.js";
 import { SnapshotReader } from "./snapshot.js";
-import { ProjectMode, projectRoot } from "./ultracode.js";
+import { PLAN_SIZES, ProjectMode, projectRoot } from "./ultracode.js";
 import {
   activate,
   beginSave,
@@ -20,8 +20,11 @@ import {
   monitorRun,
   move,
   moveAgent,
+  movePhase,
   newView,
+  parallelQuestion,
   requestControl,
+  toggleFollow,
   updateHistory,
   updateSnapshot,
   type View,
@@ -31,11 +34,12 @@ const cli = fileURLToPath(new URL("../../dist/cli.js", import.meta.url));
 const exec = promisify(execFile);
 
 export function askArgs(view: View) {
+  const ultra = parallelQuestion(view);
   return [
     "ask",
     "--mode",
-    view.ultra ? "ultra" : "direct",
-    ...(view.ultra ? ["--max-agents", String(view.maxAgents)] : []),
+    ultra ? "ultra" : "direct",
+    ...(ultra ? ["--max-agents", String(view.maxAgents), "--size", view.planSize] : []),
     ...(view.design ? ["--design"] : []),
     "--",
     view.input,
@@ -113,6 +117,7 @@ function launch(args: string[], cwd: string): Promise<string> {
 }
 
 function navigate(state: View, page: View["page"]) {
+  state.following = false;
   state.page = page;
   state.scroll = 0;
   state.message = "";
@@ -139,7 +144,18 @@ export async function terminal(cwd: string, target?: string, args?: string[]): P
   const mode = new ProjectMode(dataDir, cwd);
   const view = newView();
   view.project = mode.root;
-  view.ultra = await mode.read();
+  async function readPreferences() {
+    const prefs = await mode.settings();
+    view.ultra = prefs.enabled;
+    view.planSize = prefs.size;
+    view.keyword = prefs.keyword;
+    view.session = prefs.session;
+  }
+  async function toggleMode() {
+    await mode.change("toggle");
+    await readPreferences();
+  }
+  await readPreferences();
   const projects = new Map<string, string>();
   function inProject(dir: string | undefined) {
     if (!dir) return false;
@@ -195,7 +211,7 @@ export async function terminal(cwd: string, target?: string, args?: string[]): P
   async function refresh() {
     updateHistory(view, await history());
     if (view.save) return;
-    if (view.page !== "compose") view.ultra = await mode.read();
+    if (view.page !== "compose") await readPreferences();
     if (!current || view.page === "history" || view.page === "compose") return;
     const snap = await reader.load(current);
     if (!snap) {
@@ -280,9 +296,13 @@ export async function terminal(cwd: string, target?: string, args?: string[]): P
     if (view.page === "compose") {
       if (name === "escape") navigate(view, "history");
       else if (name === "tab") view.design = !view.design;
-      else if (name === "f7") view.ultra = await mode.change("toggle");
-      else if (name === "f8" && view.ultra) cycleMaxAgents(view);
-      else if (name === "backspace") view.input = Array.from(view.input).slice(0, -1).join("");
+      else if (name === "f7") await toggleMode();
+      else if (name === "f8" && parallelQuestion(view)) cycleMaxAgents(view);
+      else if (name === "f9" && parallelQuestion(view)) {
+        const next = PLAN_SIZES[(PLAN_SIZES.indexOf(view.planSize) + 1) % PLAN_SIZES.length]!;
+        await mode.setSize(next);
+        view.planSize = next;
+      } else if (name === "backspace") view.input = Array.from(view.input).slice(0, -1).join("");
       else if (name === "return" && view.input.trim()) view.confirm = "launch";
       else if (str && !key.ctrl && !key.meta && !str.includes("\x1b"))
         view.input = (view.input + clean(str)).slice(0, 4000);
@@ -302,10 +322,10 @@ export async function terminal(cwd: string, target?: string, args?: string[]): P
       return;
     }
     if (str === "u" || name === "f7") {
-      view.ultra = await mode.change("toggle");
+      await toggleMode();
       view.message = view.ultra
         ? "Ultracode on · Up to " + view.maxAgents + " calls per question"
-        : "Ultracode off · Direct answers";
+        : view.keyword ? "Ultracode off · Type ultracode to enable it for one question" : "Ultracode off · Direct answers";
       return;
     }
     if (str === "?" && view.page !== "help") {
@@ -323,8 +343,10 @@ export async function terminal(cwd: string, target?: string, args?: string[]): P
     const step = Math.max(1, output.rows - 8);
     if (name === "up" || str === "k") move(view, -1);
     else if (name === "down" || str === "j") move(view, 1);
-    else if (str === "[" || str === "]") moveAgent(view, str);
-    else if (name === "pageup") move(view, -step);
+    else if (str === "[" || str === "]") {
+      if (view.page === "tree") movePhase(view, str);
+      else moveAgent(view, str);
+    } else if (name === "pageup") move(view, -step);
     else if (name === "pagedown") move(view, step);
     else if (name === "home") move(view, -Infinity);
     else if (name === "end") move(view, 1e8);
@@ -341,7 +363,9 @@ export async function terminal(cwd: string, target?: string, args?: string[]): P
       const record = view.snapshot.record;
       if (str === "o") navigate(view, "result");
       if (str === "l") navigate(view, "logs");
+      if (str === "a") toggleFollow(view);
       if (str === "f") {
+        view.following = false;
         view.activity = [];
         view.filter = filters[(filters.indexOf(view.filter) + 1) % filters.length]!;
         view.cursor = view.offset = 0;
