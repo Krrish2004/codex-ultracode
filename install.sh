@@ -219,6 +219,7 @@ install_main() {
   node "$stage/npm/bin/npm-cli.js" ci --ignore-scripts --no-audit --no-fund
   node "$stage/npm/bin/npm-cli.js" run build
   chmod 755 bin/codex-default bin/codex-ultra bin/workflow install.sh dist/cli.js
+  mkdir -p "$config"
   "$vendor/bin/codex" --version
   fetch https://github.com/openai/codex/releases/download/rust-v0.180.0/codex-exec-server-x86_64-unknown-linux-musl.tar.gz "$stage/server.tgz"
   echo "dc8de0927af39185520bdbdba8c30854dc33ba1c609da7708d6ac2b91f7deab8  $stage/server.tgz" | sha256sum -c -
