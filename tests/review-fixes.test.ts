@@ -110,7 +110,11 @@ test("runs that share notes keep separate histories, however many calls they mak
   await writeFile(path.join(cwd, "a.ts"), "1"); await writeFile(path.join(cwd, "b.ts"), "1");
   const body = `const spec = { name: 'c', files: ['*.ts'] }\nfor (let i = 0; i < 45; i++) await context(spec)\nreturn agent('x', { context: await context(spec) })`;
   const journals = [new InMemoryWorkflowJournal(), new InMemoryWorkflowJournal()];
-  const go = (index: number) => { const runner = reader(cwd, []); return run(body, { runner, cwd, contextDir, runId: `r${index}`, journal: journals[index]! }).then(() => runner.calls.length); };
+  // Neither run may save its notes before the other has asked, or the second would rightly reuse them.
+  let asked = 0, release = () => {};
+  const both = new Promise<void>((resolve) => { release = resolve; });
+  const wait = () => { if (++asked === 2) release(); return both; };
+  const go = (index: number) => { const runner = reader(cwd, [], wait); return run(body, { runner, cwd, contextDir, runId: `r${index}`, journal: journals[index]! }).then(() => runner.calls.length); };
   assert.deepEqual(await Promise.all([go(0), go(1)]), [2, 2]);
   assert.deepEqual([await go(0), await go(1)], [0, 0]);
 });

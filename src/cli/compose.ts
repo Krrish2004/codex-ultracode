@@ -30,7 +30,8 @@ export async function composeScript(
   const guide = await readFile(guidePath, "utf8");
   const request = "Write one workflow script for the task below, following the guide in the shared context. Look at the project " +
     "first when that helps you choose what to split up. The script runs in strict mode with read-only agents. Do not set " +
-    "provider or model. Scale the number of agents to the task and never drop coverage without calling log(). " +
+    "provider or model. Adapt the check recipes to this task, or use a patterns helper when it fits as is. " +
+    "Scale the number of agents to the task and never drop coverage without calling log(). " +
     `Return the complete script, starting with export const meta.\n\nTask: ${JSON.stringify(task)}`;
   let problem = "";
   let usage = EMPTY_USAGE;
