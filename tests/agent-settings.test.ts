@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { execFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -49,6 +49,19 @@ test("project settings round-trip between the CLI and MCP, with one-off override
   await call("ask",{task:"Review",agentSettings:{all:{effort:"medium"}}});
   assert.ok(argv.includes('--agent-settings={"all":{"effort":"medium"}}'));
   assert.deepEqual(await run("show"), settings);
+  const session = path.join(cwd, "session-agent-settings.json");
+  await writeFile(path.join(cwd, "project"), cwd);
+  await writeFile(session, JSON.stringify({ all: { effort: "low" } }));
+  const prior = process.env.CODEX_ULTRA_RUNTIME;
+  process.env.CODEX_ULTRA_RUNTIME = cwd;
+  t.after(() => { if (prior === undefined) delete process.env.CODEX_ULTRA_RUNTIME; else process.env.CODEX_ULTRA_RUNTIME = prior; });
+  assert.equal(await run("compact"), 400000);
+  assert.equal(await run("compact", "350000"), 350000);
+  assert.deepEqual(await run("show"), {all:{effort:"low"}, autoCompactTokens:350000});
+  delete process.env.CODEX_ULTRA_RUNTIME;
+  assert.deepEqual(await call("agent_settings", {}), {...settings, autoCompactTokens:350000});
+  assert.equal(await run("compact", "default"), 400000);
+  await assert.rejects(run("compact", "-1"));
   await call("agent_settings",{settings:{}});
   assert.deepEqual(await run("show"), {});
 });

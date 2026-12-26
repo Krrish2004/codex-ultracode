@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { parseAgentSettings, readAgentSettings, writeAgentSettings } from "./agent-settings.js";
+import { DEFAULT_AUTO_COMPACT_TOKENS, setAutoCompactTokens, parseAgentSettings, readAgentSettings, writeAgentSettings } from "./agent-settings.js";
 import type { RunFlags } from "./cli/commands.js";
 import { workflowDataDir } from "./paths.js";
 import { builtInCommand, modeCommand, PLAN_SIZES } from "./cli/ultracode.js";
@@ -63,6 +63,7 @@ const HELP = `codex-workflow — run Claude-compatible dynamic workflows, backed
 Usage:
   codex-workflow effort                   Adjust workflow effort and toggle Ultracode
   codex-workflow config                   Manage workflow settings
+  codex-workflow agents compact [N|default]   Inspect or set automatic context compaction
   codex-workflow agents [show|set|reset]  Project model and effort rules
   codex-workflow tui [runId] [--fullscreen]  Inline workflow panel or full dashboard
   codex-workflow demo [--json]             Offline demo with five simulated agents
@@ -243,6 +244,16 @@ async function main(): Promise<number> {
   if (command === "agents") {
     const cwd = flags.cwd ?? process.cwd();
     const action = target ?? "show";
+    if (action === "compact") {
+      const value = positionals[2];
+      if (flags.agentSettings || positionals.length > 3 || (value !== undefined && value !== "default" && !/^[1-9]\d*$/.test(value))) {
+        console.error("Usage: codex-workflow agents compact [positive token count|default]");
+        return 2;
+      }
+      if (value !== undefined) await setAutoCompactTokens(cwd, value === "default" ? undefined : Number(value));
+      console.log((await readAgentSettings(cwd, true)).autoCompactTokens ?? DEFAULT_AUTO_COMPACT_TOKENS);
+      return 0;
+    }
     if (positionals.length > 2 || !["show", "set", "reset"].includes(action) ||
         (action === "set") !== !!flags.agentSettings) {
       console.error("Usage: codex-workflow agents show | set --agent-settings JSON | reset");

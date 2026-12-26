@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { resolveAgentSettings } from "./agent-settings.js";
+import { parseAutoCompactTokens, resolveAgentSettings } from "./agent-settings.js";
 import { atomicWriteFile } from "./atomic-file.js";
 import { ContextPacks, type InOrder } from "./context-pack.js";
 import { WorkflowAbortError, WorkflowAgentCapError, WorkflowBudgetExceededError, WorkflowInputError } from "./errors.js";
@@ -182,6 +182,7 @@ export async function runWorkflow<T = unknown>(
 function createRunContext(options: WorkflowRunOptions, runId: string): RunContext {
   const state: RuntimeState = { logs: [], phases: [], agentCount: 0, nextAgentIndex: 0, cacheHits: 0, spent: 0, failures: [], usage: EMPTY_USAGE };
   const tokenBudget = options.tokenBudget;
+  const autoCompactTokens = parseAutoCompactTokens(options.agentSettings?.autoCompactTokens);
   const limiter = createLimiter(resolveConcurrency(options.concurrency));
   const internalAbort = new AbortController();
   const agentSignal = options.signal ? anySignal([internalAbort.signal, options.signal]) : internalAbort.signal;
@@ -309,6 +310,7 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
     const cacheKeyOptions = {
       ...(userLabel ? authored : omitKey(authored, "label")),
       ...((choice.model || choice.effort) && { agentSettings: choice }),
+      ...(autoCompactTokens !== undefined && { autoCompactTokens }),
     };
     const keyFor = (text: string) => workflowAgentCacheKey({
       prompt: text, options: cacheKeyOptions, ...(definition ? { definition: definition.hash } : {}),
@@ -356,6 +358,7 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
         runId,
         cacheKey,
         ...(choice.model && { modelOverride: choice.model }),
+        ...(autoCompactTokens !== undefined && { autoCompactTokens }),
         ...(assignedPhase !== undefined ? { phase: assignedPhase } : {}),
         ...(sharedContext !== undefined ? { sharedContext } : {}),
         ...(definition ? { definition } : {}),

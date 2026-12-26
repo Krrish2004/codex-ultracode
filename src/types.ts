@@ -122,6 +122,8 @@ export interface WorkflowAgentCall {
   cacheKey: string;
   /** Operator-selected model, distinct from a portable workflow routing hint. */
   modelOverride?: string;
+  /** Operator-selected automatic compaction threshold for Codex. */
+  autoCompactTokens?: number;
   /** Resolved text of `options.context`. */
   sharedContext?: string;
   /** Session that already holds the shared context. */

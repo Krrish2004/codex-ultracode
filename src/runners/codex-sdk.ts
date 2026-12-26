@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { Codex, type CodexOptions, type SandboxMode, type Thread, type ThreadOptions } from "@openai/codex-sdk";
 import { resolveBackendOptions } from "../providers/options.js";
-import type { AgentChoice } from "../agent-settings.js";
+import { DEFAULT_AUTO_COMPACT_TOKENS, type AgentChoice } from "../agent-settings.js";
 import type { AgentUsage, UsagePricing, WorkflowAgentCall, WorkflowAgentMeta, WorkflowAgentOptions, WorkflowAgentRunner } from "../types.js";
 import { priceUsage } from "../usage.js";
 import { isMcpRestricted, listMcpServers, mcpOverrides, narrowSandbox, type McpServers } from "./access.js";
@@ -20,6 +20,7 @@ const serverListings = new Map<string, Promise<McpServers>>();
 type TurnOptions = NonNullable<Parameters<Thread["run"]>[1]>;
 
 const SESSION_CHECK_MS = 400;
+const AUTO_COMPACT_CONFIG_KEY = "model_auto_compact_token_limit";
 
 export interface CodexSdkAgentRunnerOptions {
   codex?: Codex;
@@ -158,8 +159,17 @@ export class CodexSdkAgentRunner implements WorkflowAgentRunner {
   private async client(call: WorkflowAgentCall, cwd = this.options.cwd ?? process.cwd()): Promise<CodexTarget> {
     const { codex, codexOptions = {} } = this.options;
     const command = this.options.command ?? process.env.CODEX_WORKFLOW_CODEX_COMMAND ?? codexOptions.codexPathOverride;
-    if (codex) return { client: codex, command: command ?? "codex", overrides: [], env: process.env };
-    const base = { ...codexOptions, ...(command ? { codexPathOverride: command } : {}) };
+    const config = { [AUTO_COMPACT_CONFIG_KEY]: DEFAULT_AUTO_COMPACT_TOKENS, ...codexOptions.config };
+    const configOverrides = [...(codexOptions.configOverrides ?? [])];
+    if (call.autoCompactTokens !== undefined) {
+      configOverrides.push(`${AUTO_COMPACT_CONFIG_KEY}=${call.autoCompactTokens}`);
+    }
+    const own = [
+      ...flattenConfig(config), ...configOverrides,
+      ...(codexOptions.baseUrl ? [`openai_base_url=${JSON.stringify(codexOptions.baseUrl)}`] : []),
+    ];
+    if (codex) return { client: codex, command: command ?? "codex", overrides: own, env: process.env };
+    const base = { ...codexOptions, config, ...(command ? { codexPathOverride: command } : {}) };
     const bundled = command ? { executable: command, pathDirs: [] } : bundledCodex();
     const { executable } = bundled;
     const inherited = codexOptions.env ?? process.env;
@@ -167,16 +177,12 @@ export class CodexSdkAgentRunner implements WorkflowAgentRunner {
       ...inherited, ...(codexOptions.apiKey ? { CODEX_API_KEY: codexOptions.apiKey } : {}),
       ...(bundled.pathDirs.length ? { PATH: [...bundled.pathDirs, inherited.PATH].filter(Boolean).join(path.delimiter) } : {}),
     };
-    const own = [
-      ...flattenConfig(codexOptions.config ?? {}), ...(codexOptions.configOverrides ?? []),
-      ...(codexOptions.baseUrl ? [`openai_base_url=${JSON.stringify(codexOptions.baseUrl)}`] : []),
-    ];
     // MCP tools run outside the sandbox, so a read-only definition has to lose them as well.
     const rules = [this.options.mcp, call.options.access?.mcp, call.definition?.readOnly ? false : undefined];
     const servers = await this.mcpServers(executable, env, own, cwd, isMcpRestricted(...rules));
     const mcp = mcpOverrides(servers, ...rules);
-    const key = JSON.stringify(mcp);
-    const client = this.clients.get(key) ?? new Codex({ ...base, configOverrides: [...(codexOptions.configOverrides ?? []), ...mcp] });
+    const key = JSON.stringify([call.autoCompactTokens, mcp]);
+    const client = this.clients.get(key) ?? new Codex({ ...base, configOverrides: [...configOverrides, ...mcp] });
     this.clients.set(key, client);
     return { client, command: executable, overrides: [...own, ...mcp], env };
   }

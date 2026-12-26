@@ -50,6 +50,8 @@ codex-workflow ask --mode ultra --tui -- "Trace how retries propagate through th
 
 The question runs with read-only agents and counts toward your Codex usage.
 
+Automatic compaction defaults to 400,000 tokens, subject to the model context limit. [Change the threshold](docs/ultracode.md#automatic-context-compaction).
+
 ## Documentation
 
 - [Ultracode guide](docs/ultracode.md) for keyboard controls, parallel planning, and reviewed patches.

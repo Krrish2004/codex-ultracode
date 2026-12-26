@@ -1154,7 +1154,7 @@ function resolveRunnerConfig(flags: RunFlags, loaded?: LoadedProviderConfig): Ru
     config.configHash = loaded.hash;
   }
   if (flags.provider) config.defaultProvider = flags.provider;
-  if (flags.agentSettings?.all || flags.agentSettings?.agents) config.agentSettings = flags.agentSettings;
+  if (flags.agentSettings && Object.keys(flags.agentSettings).length > 0) config.agentSettings = flags.agentSettings;
   return config;
 }
 

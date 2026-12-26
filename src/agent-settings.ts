@@ -8,6 +8,7 @@ import { WorkflowInputError } from "./errors.js";
 import { workflowDataDir } from "./paths.js";
 import type { WorkflowAgentOptions } from "./types.js";
 
+export const DEFAULT_AUTO_COMPACT_TOKENS = 400_000;
 export const MODELS = [
   "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol",
   "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
@@ -15,7 +16,12 @@ export const MODELS = [
 export const EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] as const;
 export type Effort = (typeof EFFORTS)[number] | "minimal";
 export interface AgentChoice { model?: string; effort?: Effort }
-export interface AgentSettings { all?: AgentChoice; agents?: Record<string, AgentChoice> }
+export interface AgentSettings {
+  all?: AgentChoice;
+  agents?: Record<string, AgentChoice>;
+  /** Automatic compaction threshold for Codex workflow agents. */
+  autoCompactTokens?: number;
+}
 
 function object(value: unknown): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -49,8 +55,12 @@ function parseChoice(value: unknown): AgentChoice {
 
 export function parseAgentSettings(value: unknown): AgentSettings {
   const data = object(value);
-  if (Object.keys(data).some(key => key !== "all" && key !== "agents")) throw new WorkflowInputError("Use all and agents for routing.");
+  if (Object.keys(data).some(key => key !== "all" && key !== "agents" && key !== "autoCompactTokens")) {
+    throw new WorkflowInputError("Supported agent settings are all, agents and autoCompactTokens.");
+  }
   const result: AgentSettings = {};
+  const autoCompactTokens = parseAutoCompactTokens(data.autoCompactTokens);
+  if (autoCompactTokens !== undefined) result.autoCompactTokens = autoCompactTokens;
   if (data.all !== undefined) result.all = parseChoice(data.all);
   if (data.agents !== undefined) {
     result.agents = {};
@@ -64,6 +74,14 @@ export function parseAgentSettings(value: unknown): AgentSettings {
     }
   }
   return result;
+}
+
+export function parseAutoCompactTokens(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+    throw new WorkflowInputError("autoCompactTokens must be a positive safe integer.");
+  }
+  return value;
 }
 
 export function resolveAgentSettings(settings: AgentSettings | undefined, index: number, options: WorkflowAgentOptions): AgentChoice {
@@ -105,7 +123,19 @@ async function readFileSettings(file: string): Promise<AgentSettings | undefined
 export async function readAgentSettings(cwd: string, projectOnly = false): Promise<AgentSettings> {
   const session = sessionFile(cwd);
   const local = session && !projectOnly ? await readFileSettings(session) : undefined;
-  return local ?? await readFileSettings(settingsPath(cwd)) ?? {};
+  const project = await readFileSettings(settingsPath(cwd)) ?? {};
+  if (!local) return project;
+  // Session choices concern model routing. Compaction follows the project across sessions.
+  delete local.autoCompactTokens;
+  if (project.autoCompactTokens !== undefined) local.autoCompactTokens = project.autoCompactTokens;
+  return local;
+}
+
+export async function setAutoCompactTokens(cwd: string, tokens: number | undefined): Promise<void> {
+  const settings = await readAgentSettings(cwd, true);
+  if (tokens === undefined) delete settings.autoCompactTokens;
+  else settings.autoCompactTokens = tokens;
+  await atomicWriteFile(settingsPath(cwd), JSON.stringify(parseAgentSettings(settings)) + "\n");
 }
 
 export async function writeAgentSettings(cwd: string, settings: AgentSettings, sessionOnly = false): Promise<void> {

@@ -134,7 +134,7 @@ export class WorkflowMcpServer {
     const agentSettings = {
       type: "object", additionalProperties: false,
       description: "Override routing for this run. Use all for defaults, agents keyed by index, phase:NAME or label:NAME for individual overrides.",
-      properties: { all: choice, agents: { type: "object", additionalProperties: choice } },
+      properties: { autoCompactTokens: integer("Automatic context compaction threshold in tokens (default 400000)", 1, Number.MAX_SAFE_INTEGER), all: choice, agents: { type: "object", additionalProperties: choice } },
     };
     const limits = { agentSettings, maxAgents: integer("Hard cap on agent calls"), budget: string("Output token budget, such as 500k") };
     return {

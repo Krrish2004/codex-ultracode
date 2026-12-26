@@ -74,6 +74,26 @@ hint. **Alt+W** changes the trigger without editing the message. It does not dis
 enabled project preference. The launcher communicates that choice to the CLI using its private
 session directory. Explicit `--mode` still overrides routing.
 
+## Automatic context compaction
+
+Ultracode requests compaction at **400,000 context tokens** by default. Codex caps the
+threshold at 90% of the effective model context window. A 272,000-token window therefore
+compacts by 244,800 tokens even when the requested limit is higher. This is independent
+of the workflow output budget.
+
+```bash
+codex-workflow agents compact           # inspect the project limit
+codex-workflow agents compact 320000    # change only this limit
+codex-workflow agents compact default   # restore 400000
+```
+
+The main agent can use the command above to preserve other routing rules. In MCP, include
+`autoCompactTokens` in the complete `agent_settings` object or supply it in `agentSettings`
+on an individual run. Changes affect new workflow runs and the next interactive Codex
+launch. Resuming a workflow uses the recorded settings unless explicitly overridden.
+Library callers that inject a preconstructed Codex SDK client must configure the threshold
+on that client at construction. The CLI and MCP server create their own clients.
+
 ## Choose models and reasoning effort
 
 Press **m** in history, the phase view or agent details. Press **F2** while composing.

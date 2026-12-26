@@ -50,6 +50,9 @@ fi
 export CODEX_ULTRA_PROJECT
 CODEX_ULTRA_PROJECT=$(CDPATH= cd -- "$project" && pwd -P)
 export CODEX_ULTRA_SESSION=1
+if compact=$(codex-workflow agents compact --cwd "$CODEX_ULTRA_PROJECT") && [[ $compact =~ ^[1-9][0-9]*$ ]]; then
+  set -- -c "model_auto_compact_token_limit=$compact" "$@"
+fi
 
 # A CLI override would replace existing developer instructions. Keep those intact.
 config=${CODEX_HOME:-"$HOME/.codex"}
