@@ -7,7 +7,9 @@ import { parseAutoCompactTokens, resolveAgentSettings } from "./agent-settings.j
 import { atomicWriteFile } from "./atomic-file.js";
 import { ContextPacks, type InOrder } from "./context-pack.js";
 import { WorkflowAbortError, WorkflowAgentCapError, WorkflowBudgetExceededError, WorkflowInputError } from "./errors.js";
+import { cliHooks, WorkflowHooks } from "./hooks.js";
 import { cloneJournalResult, journalEntryFromCall, workflowAgentCacheKey } from "./journal.js";
+import { canRetryProviderLimit, providerLimit } from "./provider-limit.js";
 import { parseWorkflowScript } from "./parser.js";
 import { PATTERNS_SOURCE } from "./patterns.js";
 import { compileAgentSchema, describeSchemaErrors } from "./schema-check.js";
@@ -151,13 +153,20 @@ export async function runWorkflow<T = unknown>(
   const parsed = parseWorkflowScript(script);
   if (options.strict) assertStrictScript(script);
   const runId = options.runId ?? `wf_${cryptoRandomId()}`;
-  const ctx = createRunContext(options, runId);
+  const inherited = cliHooks.getStore();
+  const managed = inherited === null || inherited?.runId === runId;
+  const hooks = managed ? inherited ?? undefined :
+    await WorkflowHooks.start(runId, options.cwd ?? process.cwd(), { name: parsed.meta.name, strict: !!options.strict }, options.signal);
+  let ctx: RunContext | undefined;
+  let completed = false;
 
   try {
+    ctx = createRunContext(options, runId, hooks);
     // The result already crossed the Bun-child IPC boundary as JSON (child-side `assertNoWorkflowPromises`
     // is the real serializability guard), so it is a fresh, structured-cloneable value — no extra clone here.
     const result = await executeWorkflow(parsed.body, parsed.meta, ctx, options.args, 0, undefined);
 
+    completed = true;
     return {
       meta: parsed.meta,
       result: result as T,
@@ -171,15 +180,21 @@ export async function runWorkflow<T = unknown>(
       usage: ctx.state.usage,
     };
   } finally {
-    if (ctx.inFlight.size > 0) {
-      ctx.emitLog(`workflow finished with ${ctx.inFlight.size} un-awaited agent(s) still in flight; cancelling them.`);
+    if (ctx) {
+      if (ctx.inFlight.size > 0) {
+        ctx.emitLog(`workflow finished with ${ctx.inFlight.size} un-awaited agent(s) still in flight; cancelling them.`);
+      }
+      ctx.internalAbort.abort();
+      await Promise.allSettled([...ctx.inFlight]);
     }
-    ctx.internalAbort.abort();
-    await Promise.allSettled([...ctx.inFlight]);
+    if (hooks && !managed) {
+      await hooks.finish(completed ? (ctx?.state.failures.length ? "partial" : "completed") :
+        options.signal?.aborted ? "cancelled" : "failed");
+    }
   }
 }
 
-function createRunContext(options: WorkflowRunOptions, runId: string): RunContext {
+function createRunContext(options: WorkflowRunOptions, runId: string, hooks?: WorkflowHooks): RunContext {
   const state: RuntimeState = { logs: [], phases: [], agentCount: 0, nextAgentIndex: 0, cacheHits: 0, spent: 0, failures: [], usage: EMPTY_USAGE };
   const tokenBudget = options.tokenBudget;
   const autoCompactTokens = parseAutoCompactTokens(options.agentSettings?.autoCompactTokens);
@@ -210,6 +225,13 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
   };
 
   const budgetExhausted = () => tokenBudget != null && remainingBudget(tokenBudget, state) <= 0;
+
+  const spend = (tokens: number) => {
+    state.spent += tokens;
+    if (hooks && tokenBudget != null && budgetExhausted()) {
+      hooks.limit("tokenBudget", tokenBudget, state.spent);
+    }
+  };
 
   const ctx: RunContext = {
     state,
@@ -286,6 +308,7 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
       ...(definition?.model && !requested.model && !requested.provider ? { model: definition.model } : {}),
     };
     if (state.agentCount >= ctx.maxAgents) {
+      hooks?.limit("maxAgents", ctx.maxAgents, state.agentCount);
       throw new WorkflowAgentCapError(
         `Workflow agent() call cap reached (${ctx.maxAgents}). This usually means a loop using budget.remaining() never terminates because no token budget was set — remaining() returns Infinity when budget.total is null. Add a hard iteration cap to the loop, or pass a token budget.`,
       );
@@ -317,7 +340,9 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
     });
     let cacheKey = keyFor(taskPrompt);
 
-    return limiter(async () => {
+    let dispatched: Record<string, unknown> | undefined;
+    let outcome = "failed";
+    const dispatch = async () => {
       throwIfAborted();
       if (options.waitUntilRunning) await options.waitUntilRunning(runSignal);
       throwIfAborted();
@@ -375,6 +400,8 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
       const maxAttempts = ctx.agentMaxAttempts;
       let runner: WorkflowAgentRunner | undefined;
       let lastMessage = "";
+      let attempts = 0;
+      let notifiedLimit = false;
       let restarting = false;
       let manualRestarts = 0;
       for (let attempt = 1; attempt <= maxAttempts;) {
@@ -382,13 +409,33 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
         if (options.waitUntilRunning) await options.waitUntilRunning(runSignal);
         throwIfAborted();
         if (budgetExhausted()) {
+          outcome = "skipped";
           emitLog(`agent ${label} skipped: workflow token budget exhausted`);
           options.onProgress?.(agentProgress(label, assignedPhase, "skipped", { index, key: cacheKey, result: null, ...routing }));
           return null;
         }
 
-        // Resolve once for uncached calls that dispatch. Routing errors remain fatal.
-        runner ??= resolveRunner(callOptions);
+        // Gate a logical call once, before any priming, fork or backend work. A slow
+        // decision must pass through the pause and budget checks again before dispatch.
+        if (!runner) {
+          runner = resolveRunner(callOptions);
+          if (hooks) {
+            const details = { index, label, phase: assignedPhase, provider: callOptions.provider,
+              agentType: callOptions.agentType, access: callOptions.access, ...routing };
+            if (hooks.checksAgent) {
+              try {
+                await hooks.emit("AgentStart", details, runSignal);
+              } catch (error) {
+                options.onProgress?.(agentProgress(label, assignedPhase, "failed", {
+                  index, key: cacheKey, ...routing, error: errorMessage(error),
+                }));
+                throw error;
+              }
+            }
+            dispatched = details;
+            if (hooks.checksAgent) continue;
+          }
+        }
         if (restarting) {
           options.onProgress?.(agentProgress(label, assignedPhase, "started", liveDetail));
         }
@@ -399,6 +446,7 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
         );
         const signal = activeAttempt?.signal ?? runSignal;
         let acceptingMeta = true;
+        let workObserved = false;
         let sessionId: string | undefined;
         let backend: string | undefined;
         let outputTokens: number | undefined;
@@ -406,6 +454,7 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
         let warm: WarmUpTurn | undefined;
         const onMeta = (meta: WorkflowAgentMeta) => {
           if (!acceptingMeta || signal.aborted) return;
+          if (meta.responding || meta.usage || meta.outputTokens || meta.worktreePreserved) workObserved = true;
           if (meta.backend) backend = meta.backend;
           if (meta.sessionId) {
             sessionId = meta.sessionId;
@@ -444,12 +493,13 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
             const forkFrom = context && agentOptions.fork && !cannotFork.has(active) ? await primeSession(active, call, signal) : undefined;
             const raw = await (forkFrom === undefined ? runPlain() : active.run({ ...call, forkFrom }, signal, onMeta).catch((error: unknown) => {
               // With a session, the fork itself worked and this is an ordinary failure.
-              if (signal.aborted || sessionId) throw error;
+              if (signal.aborted || sessionId || providerLimit(error)) throw error;
               cannotFork.add(active);
               warnOnce(`could not fork a session (${errorMessage(error)}); sending the shared context instead`);
               return runPlain();
             }));
             if (signal.aborted) return undefined;
+            workObserved = true; // A throttled repair must never repeat the original task.
             try {
               return normalizeAgentResult(raw, agentOptions.schema);
             } catch (error) {
@@ -475,8 +525,9 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
 
         throwIfAborted();
         if (activeAttempt?.action) {
-          state.spent += outputTokens ?? 0;
+          spend(outputTokens ?? 0);
           if (activeAttempt.action === "stop") {
+            outcome = "stopped";
             options.onProgress?.(agentProgress(label, assignedPhase, "skipped", { index, key: cacheKey, result: null, ...routing }));
             return null;
           }
@@ -490,11 +541,27 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
           if (error instanceof WorkflowAbortError) throw error;
           // A completed-but-rejected turn (e.g. AJV validation failure) still burned real tokens; count
           // them so budget-capped loops don't overspend by a multiple across retries.
-          state.spent += outputTokens ?? 0;
+          spend(outputTokens ?? 0);
           lastMessage = error instanceof Error ? error.message : String(error);
+          attempts = attempt;
+          const limit = providerLimit(error);
+          let delay = retryBackoffMs(attempt);
+          if (limit) {
+            const retry = limit.retryable && attempt < maxAttempts && !budgetExhausted() &&
+              !workObserved && canRetryProviderLimit(runner, call);
+            if (hooks && !notifiedLimit) {
+              notifiedLimit = true;
+              await hooks.emit("UsageLimit", {
+                kind: limit.kind, index, provider: callOptions.provider, backend, attempt, retry,
+              });
+            }
+            throwIfAborted();
+            if (!retry) break;
+            delay = Math.max(delay, limit.retryAfterMs);
+          }
           if (attempt < maxAttempts && !budgetExhausted()) {
             emitLog(`agent ${label} attempt ${attempt}/${maxAttempts} failed: ${lastMessage}; retrying`);
-            await abortableDelay(retryBackoffMs(attempt), runSignal);
+            await abortableDelay(delay, runSignal);
           }
           attempt++;
           restarting = false;
@@ -504,7 +571,7 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
         // Success. Token accounting is deterministic bookkeeping and runs here. The journal write and the
         // onProgress callback are moved OUT of the retryable region and made best-effort — a disk-full put
         // or a throwing onProgress must never re-run (and re-spend) an already-paid-for model turn.
-        state.spent += outputTokens ?? estimateTokens(result);
+        spend(outputTokens ?? estimateTokens(result));
         try {
           await options.journal?.put(
             journalEntryFromCall(call, result, {
@@ -530,22 +597,37 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
         } catch (progressError) {
           emitLog(`agent ${label} onProgress(completed) threw (ignored): ${errorMessage(progressError)}`);
         }
+        outcome = "completed";
         return result;
       }
 
       // Retries exhausted: record the failure and return null so `.filter(Boolean)` works (Claude parity).
-      emitLog(`agent ${label} failed after ${maxAttempts} attempt(s): ${lastMessage}`);
+      emitLog(`agent ${label} failed after ${attempts} attempt(s): ${lastMessage}`);
       state.failures.push({
         label,
         ...(assignedPhase !== undefined ? { phase: assignedPhase } : {}),
         index,
         key: cacheKey,
-        attempts: maxAttempts,
+        attempts,
         error: lastMessage,
       });
       options.onProgress?.(agentProgress(label, assignedPhase, "failed", { error: lastMessage, index, key: cacheKey, ...routing }));
       return null;
-    });
+    };
+    if (!hooks) return limiter(dispatch);
+    // Keep hook processes within the same concurrency bound as agent turns.
+    const settled = limiter(() => dispatch().finally(async () => {
+      if (!dispatched) return;
+      const status = runSignal.aborted ? "cancelled" : outcome;
+      await hooks.emit(status === "failed" || status === "cancelled" ? "AgentError" : "AgentStop",
+        { ...dispatched, status });
+    }));
+    inFlight.add(settled);
+    try {
+      return await settled;
+    } finally {
+      inFlight.delete(settled);
+    }
   };
 
   /** Opens one shared session per runner, context and effort. Falls back to a normal call when it cannot. */
@@ -564,7 +646,7 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
       // Shared by several calls, so its cost belongs to the run and it outlives the call that asked first.
       const opened = runner.prime(call, agentSignal, ({ usage, outputTokens, warning }) => {
         recordUsage(usage);
-        state.spent += outputTokens ?? 0;
+        spend(outputTokens ?? 0);
         if (warning) warnOnce(warning);
       });
       session = opened;
@@ -575,7 +657,7 @@ function createRunContext(options: WorkflowRunOptions, runId: string): RunContex
     try {
       return await untilAborted(session, signal);
     } catch (error) {
-      if (signal.aborted) throw error;
+      if (signal.aborted || providerLimit(error)) throw error;
       warnOnce(`could not open a session to fork (${errorMessage(error)}); sending the shared context instead`);
       return undefined;
     }

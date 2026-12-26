@@ -1,6 +1,14 @@
 # Install Codex Ultracode
 
-On x86-64 Ubuntu 24.04 or Debian 13, open a normal terminal as your user and run:
+On x86-64 Ubuntu 24.04 or Debian 13 with Node.js 22.13 or later, run the npm installer as your normal user.
+
+```bash
+npx -y codex-ultracode@latest setup
+```
+
+This uses the CLI, viewer and dependency lock from the selected npm release. Repeat the command to update. Use `npx -y codex-ultracode@latest uninstall` to remove the integration. Running `npx -y codex-ultracode@latest --help` leaves your settings unchanged.
+
+Without Node.js, use the standalone installer.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Krrish2004/codex-ultracode/main/install.sh | bash

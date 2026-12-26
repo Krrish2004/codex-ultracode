@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, realpathSync, readFileSync, lstatSync } from "node:fs";
+import { existsSync, realpathSync, readFileSync, lstatSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { readFile, readdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,8 +28,44 @@ export function projectRoot(cwd: string): string {
 export const PLAN_SIZES = ["small", "medium", "large", "unrestricted"] as const;
 export type PlanSize = (typeof PLAN_SIZES)[number];
 
-export function hasUltracodeKeyword(task: string): boolean {
-  return /\bultracode\b/i.test(task);
+// Keep these matches aligned with the native chat composer. Consume code spans
+// before looking for a request, including unfinished spans while typing.
+export function workflowRequest(task: string, end?: number, keyword = true): RegExpExecArray | undefined {
+  const pattern = /```[\s\S]*?(?:```|$)|``[\s\S]*?(?:``|$)|`[^`]*(?:`|$)|\bultracode\b|\b(?:use|run|start|launch)\s+(?:(?:a|the)\s+)?(?:dynamic\s+)?workflows?\b/gi;
+  for (const match of task.matchAll(pattern)) {
+    if (match[0].startsWith("`") || (end !== undefined && match.index + match[0].length !== end)) continue;
+    if (/^ultracode$/i.test(match[0]) ? keyword :
+        /(?:^|[.!?,:;\n]|\b(?:please|then|and)|\b(?:can|could|would) you)\s*$/i.test(task.slice(0, match.index))) {
+      return match;
+    }
+  }
+  return undefined;
+}
+
+export function hasUltracodeKeyword(task: string, keyword = true): boolean {
+  return !!workflowRequest(task, undefined, keyword);
+}
+
+// The composer may submit a later draft while an earlier turn is still running.
+// Consume only a matching pending request and publish its state to this chat.
+export function consumeKeywordSuppression(prompt: string): boolean {
+  const runtime = process.env.CODEX_ULTRA_RUNTIME;
+  if (!runtime) return false;
+  const thread = process.env.CODEX_THREAD_ID ?? "";
+  const ignored = (thread ? [thread, ""] : [""]).some(id => {
+    const digest = createHash("sha256").update(id + "\0" + prompt.trim()).digest("hex");
+    try {
+      unlinkSync(path.join(runtime, "suppress-" + digest + ".pending"));
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      return false;
+    }
+  });
+  const marker = sessionPath(runtime, "ignore-keyword");
+  if (ignored) writeFileSync(marker, "true\n");
+  else rmSync(marker, { force: true });
+  return ignored;
 }
 
 interface Preferences {
@@ -110,7 +146,7 @@ export class ProjectMode {
   }
 
   keywordIgnored(): boolean {
-    return !!this.session && existsSync(path.join(path.dirname(this.session), "ignore-keyword"));
+    return !!this.session && existsSync(sessionPath(path.dirname(this.session), "ignore-keyword"));
   }
 
   async setKeyword(keyword: boolean): Promise<void> {
@@ -288,7 +324,7 @@ export async function builtInCommand(action: "ask" | "demo", task: string, flags
     demo ||
     (flags.mode
       ? flags.mode === "ultra"
-      : settings.enabled || (settings.keyword && !mode.keywordIgnored() && hasUltracodeKeyword(task)));
+      : settings.enabled || (!mode.keywordIgnored() && hasUltracodeKeyword(task, settings.keyword)));
   if (demo) process.env.CODEX_WORKFLOW_FAKE_AGENT = "1";
   const maxAgents = Number(flags["max-agents"] ?? 6);
   if (!demo && ultra && !isUltracodeAgentLimit(maxAgents)) {

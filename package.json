@@ -1,10 +1,10 @@
 {
-  "name": "codex-dynamic-workflows",
+  "name": "codex-ultracode",
   "version": "0.1.0",
   "type": "module",
-  "description": "Claude Code-compatible dynamic workflows on OpenAI Codex, with a live visual run viewer.",
+  "description": "Run parallel agents, verify results and inspect live workflows inside the Codex terminal.",
   "license": "MIT",
-  "author": "six-ddc",
+  "author": "Krrish Choudhary (https://github.com/Krrish2004)",
   "homepage": "https://github.com/Krrish2004/codex-ultracode#readme",
   "repository": {
     "type": "git",
@@ -20,7 +20,10 @@
     "agents",
     "orchestration",
     "openai",
-    "cli"
+    "cli",
+    "ultracode",
+    "multi-agent",
+    "mcp"
   ],
   "engines": {
     "node": ">=22.13"
@@ -28,8 +31,9 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "codex-ultra": "./bin/codex-ultra",
-    "codex-workflow": "./dist/cli.js"
+    "codex-ultracode": "bin/codex-ultracode.mjs",
+    "codex-ultra": "bin/codex-ultra",
+    "codex-workflow": "dist/cli.js"
   },
   "exports": {
     ".": {
@@ -38,12 +42,25 @@
     }
   },
   "files": [
-    "bin",
+    "bin/codex-ultracode.mjs",
+    "bin/codex-ultra",
+    "bin/codex-default",
+    "bin/codex-ultra.config.toml",
+    "bin/configure.mjs",
+    "bin/workflow",
+    "install.sh",
     "workflows",
-    "dist",
+    "dist/**/*.js",
+    "dist/**/*.d.ts",
+    "dist/install-lock.json",
     "web",
     "docs",
-    "skills"
+    "skills",
+    "native/*.patch",
+    "native/LICENSE",
+    "native/NOTICE",
+    "examples",
+    "SECURITY.md"
   ],
   "scripts": {
     "build": "npm run build:web && tsc -p tsconfig.json",
@@ -53,7 +70,8 @@
     "test": "npm run build && npm run test:unit",
     "test:unit": "tsx --test \"tests/*.test.ts\"",
     "test:deepresearch": "tsx --test tests/deep-research-compat.test.ts",
-    "typecheck": "tsc -p tsconfig.test.json && tsc -p tsconfig.web.json"
+    "typecheck": "tsc -p tsconfig.test.json && tsc -p tsconfig.web.json",
+    "prepack": "node --input-type=module -e \"import { mkdirSync, copyFileSync } from 'node:fs'; mkdirSync('dist',{recursive:true}); copyFileSync('package-lock.json','dist/install-lock.json')\""
   },
   "dependencies": {
     "@openai/codex-sdk": "0.180.0",
@@ -70,5 +88,11 @@
     "react-dom": "^19.2.7",
     "tsx": "^4.20.0",
     "vite": "^8.0.16"
+  },
+  "contributors": [
+    "six-ddc (original codex-dynamic-workflows)"
+  ],
+  "publishConfig": {
+    "access": "public"
   }
 }

@@ -309,3 +309,30 @@ codex-workflow run script.js --strict --max-agents 12 --budget 200k --args '{"fi
 - Give every loop a limit: a round count, `maxRounds`, or the budget.
 - Size the run to the request. A quick check needs a few agents, not fifty.
 - Return failures and gaps with the result.
+
+
+## Choosing a plan or a script
+
+For a one-off investigation, `ask --mode ultra` uses a read-only planner. The planner names phases,
+assigns short questions and specifies dependencies. The built-in workflow validates those data before
+dispatch. Independent tasks can run across phases. Failed dependencies block only their dependents.
+Invalid plans fall back to bounded investigation questions.
+
+For multi-part work the planner can add up to 12 short acceptance criteria in a `coverage` array.
+Reviewers challenge individual reports first. When a reviewer asks for missing evidence, the workflow
+can collect it and ask another agent to verify it. If the plan includes criteria, a final independent
+reviewer looks for contradictions and missed requirements across batches. This extra check needs a
+spare agent slot after reserving synthesis and at least 2,000 remaining output tokens when a token
+budget applies. This threshold is an estimate. The runtime still enforces the configured budget.
+The result flags skipped or incomplete checks and any disputed criteria.
+
+For custom orchestration, the MCP tool `compose_workflow` accepts either a task or an existing script.
+
+- Send `{"task":"Compare the public API with its examples"}` to generate a draft with a read-only
+  agent. Optional `agentSettings` apply to the authoring agent. Generation consumes model tokens.
+- Send `{"script":"export const meta = { name: 'sample', description: 'Example' }; return 1"}`
+  to parse and strict-check a draft locally without a model call.
+
+Both forms return the full source with `executed: false`. The tool never installs or executes the
+draft. Review the source before running it as local code. Strict checks do not sandbox a script.
+The separate `run_workflow` tool still requires server permission for inline scripts.

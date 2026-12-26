@@ -1,3 +1,4 @@
+import { mailbox, wake } from "./wake.js";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile } from "node:fs/promises";
@@ -57,6 +58,16 @@ export async function launchDetached(
       throw new Error(detail ? `${error.message}: ${detail}` : error.message);
     });
     child.removeAllListeners();
+    // A killed runner cannot send its own notice. Its long-lived MCP parent
+    // observes exit without polling. Never resend a normal terminal event.
+    const thread = options.env?.CODEX_THREAD_ID ?? process.env.CODEX_THREAD_ID;
+    if (options.notify !== false && thread && mailbox(thread)) {
+      const onExit = async () => {
+        const { state } = await waitForRun(runId, { timeoutMs: 0 });
+        if (state === "interrupted") await wake(runId, state, thread);
+      };
+      child.once("exit", () => void onExit().catch(() => {}));
+    }
     child.disconnect();
     child.unref();
     return { runId, pid: child.pid!, log };
@@ -132,6 +143,7 @@ export function takeNotifyFlag(): boolean {
 
 /** Desktop notice with the name and outcome only. The result may be private. */
 export async function notifyFinished(name: string, runId: string, status: string, command = "notify-send"): Promise<void> {
+  if (await wake(runId, status)) return;
   if (process.platform !== "linux") return;
   try {
     await promisify(execFile)(command, ["--app-name=codex-workflow", "--", `Workflow ${status}`, `${name} (${runId})`], { timeout: 5000 });

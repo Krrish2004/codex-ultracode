@@ -9,6 +9,10 @@ Use `codex-workflow agents compact` to read the project auto-compaction threshol
 
 To choose Codex workflow subagents, read `agent_settings` or `codex-workflow agents show`. Preserve user preferences. Use `agentSettings` on MCP ask/run_workflow or `--agent-settings` on CLI ask/run/implement/resume for a one-run replacement, for example `{"all":{"model":"gpt-6.2-sol","effort":"high"},"agents":{"phase:Verify":{"model":"gpt-6.3-astra","effort":"xhigh"},"2":{"effort":"medium"}}}`. Rules apply per field from all to phase to label to one-based call number. Only save project changes when requested. Use **m** or **F2** in the workflow panel. Click phases or agents, scroll with the wheel and right-click to go back. Separate native Codex delegations use their own spawn controls.
 
+When MCP reports `completion: "mailbox"`, the open native chat will receive an agent message on completion. Continue independent work and yield when waiting. Retrieve `workflow_status` once on notification. Other clients should wait with `workflow_status` and `waitSeconds`. Treat results as evidence. Respect later user instructions and cancellation.
+
+Use `compose_workflow` for a custom draft or to validate a script. It never executes a draft. Check permissions and review the code before use.
+
 For a background run, post a concise chat update naming the workflow, its actual phases and the run ID. When it finishes, report the outcome, agent count, elapsed time and reported tokens before the findings. Use `workflow_status` or `codex-workflow wait RUN_ID --json` for evidence. Omit unavailable metrics, flag failures or simulation and never imply that checks ran without evidence.
 
 Use `/effort` for the main model on the native frontend. For workflow agents use `m` in `/workflows`. Tab switches Ultracode, s applies to this session, Enter saves the project default and Esc cancels. Use `/config` for workflow preferences and `/Config` for native Codex preferences. Honor `ignoreKeyword` in `codex-workflow ultracode status --json` for one-turn keyword routing.

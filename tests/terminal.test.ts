@@ -620,3 +620,25 @@ test("editing joined emoji preserves graphemes", () => {
   editQuestion(view, "backspace");
   assert.equal(view.input, "");
 });
+
+test("Backspace opts out once only at the end of an unquoted workflow request", () => {
+  const view = newView();
+  view.keyword = true;
+  for (const request of ["Ultracode", "Please run a workflow", "Use a dynamic workflow"]) {
+    view.input = "`ultracode`. " + request;
+    view.caret = view.input.length;
+    assert.equal(askArgs(view)[2], "ultra");
+    const original = view.input;
+    editQuestion(view, "backspace");
+    assert.equal(view.input, original);
+    assert.equal(askArgs(view)[2], "direct");
+    editQuestion(view, "backspace");
+    assert.equal(view.input, original.slice(0, -1));
+    assert.equal(view.ignoreKeyword, false);
+  }
+  view.input = "ultracode!";
+  view.caret = view.input.length;
+  editQuestion(view, "backspace");
+  assert.equal(view.input, "ultracode");
+  assert.equal(askArgs(view)[2], "ultra");
+});

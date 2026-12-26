@@ -79,7 +79,7 @@ else
   set -- -c 'model="gpt-6.2-sol"' -c 'model_reasoning_effort="high"' "$@"
 fi
 if [[ $custom_instructions == false ]]; then
-  guidance='In this codex-ultra session, check `codex-workflow ultracode status --short` in the launch directory at the start of each substantive user task. When the prompt mentions ultracode, check `codex-workflow ultracode status --json`. A true ignoreKeyword disables the one-turn trigger. When ON or the keyword is enabled and requested, use the codex-dynamic-workflows skill for substantive work. Prefer the codex-workflow MCP ask tool with parallel=true and workflow_status for updates. For session overrides, pass the effective settings from codex-workflow agents show as agentSettings. If MCP is unavailable, run codex-workflow ask --mode ultra --json with the task as a single literal argument after --. For explicit live diagnostics use codex-workflow self-test --live with synthetic inputs. Add --design for design and decision-making tasks to use Astra 6.3 xhigh. Verify findings and finish requested changes yourself. Skip workflows for simple, sensitive or restricted tasks or when the user requests it. Use /effort and Tab for Ultracode, and /workflows to inspect runs. Respect existing permissions. Never start a nested workflow from a workflow agent.'
+  guidance='In this codex-ultra session, check `codex-workflow ultracode status --short` in the launch directory at the start of each substantive user task. When the prompt mentions ultracode, check `codex-workflow ultracode status --json`. A true ignoreKeyword disables the one-turn trigger. Honor per-turn routing reminders and keyword suppression, including backtick-quoted mentions. When ON or explicitly requested, use the codex-dynamic-workflows skill for substantive work. Prefer the codex-workflow MCP ask tool with parallel=true and workflow_status for updates. When completion=mailbox, yield when waiting and retrieve the result once on notification instead of polling. For session overrides, pass the effective settings from codex-workflow agents show as agentSettings. If MCP is unavailable, run codex-workflow ask --mode ultra --json with the task as a single literal argument after --. For explicit live diagnostics use codex-workflow self-test --live with synthetic inputs. Add --design for design and decision-making tasks to use Astra 6.3 at the configured effort. Verify findings and finish requested changes yourself. Skip workflows for simple, sensitive or restricted tasks or when the user requests it. Use /effort and Tab for Ultracode, and /workflows to inspect runs. Respect existing permissions. Never start a nested workflow from a workflow agent.'
   set -- -c "developer_instructions='$guidance'" "$@"
 else
   export CODEX_ULTRA_MANUAL=" · manual ask"
@@ -92,7 +92,7 @@ export CODEX_ULTRA_RUNTIME=$runtime
 socket=$runtime/socket
 cleanup() {
   if [[ -S $socket ]]; then tmux -S "$socket" kill-server 2>/dev/null || :; fi
-  for file in "$runtime"/mode-*.json "$runtime"/session-agent-settings-*.json "$runtime"/{dock,active-thread,exit,tmux.conf,socket,mode.json,project,session-agent-settings.json,ignore-keyword,keyword-off}; do
+  for file in "$runtime"/*.sock "$runtime"/turn-*.json "$runtime"/ignore-keyword-*.json "$runtime"/suppress-*.pending "$runtime"/mode-*.json "$runtime"/session-agent-settings-*.json "$runtime"/{dock,active-thread,exit,tmux.conf,socket,mode.json,project,session-agent-settings.json,ignore-keyword,keyword-off}; do
     if [[ -e $file ]]; then unlink "$file" 2>/dev/null || :; fi
   done
   rmdir "$runtime" 2>/dev/null || :
@@ -202,6 +202,12 @@ native="$HOME/.local/share/codex-dynamic-workflows/native/bin/codex"
 if [[ -x $native && $(command -v codex) == "$HOME/.local/bin/codex" ]] &&
     [[ $(codex --version) == "$("$native" --version)" ]]; then
   client=$native
+  export CODEX_ULTRA_NATIVE=1
+  # A shared daemon cannot inherit this launcher's private completion sockets.
+  if [[ " $* " != *" --no-daemon "* ]]; then set -- --no-daemon "$@"; fi
+  if [[ -f "$config/config.toml" ]] && grep -Eq '^\[mcp_servers\.codex-workflow\]' "$config/config.toml"; then
+    set -- -c "mcp_servers.codex-workflow.env.CODEX_ULTRA_RUNTIME=\"$runtime\"" "$@"
+  fi
   # The native composer must dispatch /effort to the current model picker.
   # Native dispatch knows which thread owns the prompt, including after /new.
   echo "set -g @workflows-token 0" >> "$runtime/tmux.conf"

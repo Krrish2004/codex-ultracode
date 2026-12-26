@@ -189,7 +189,7 @@ install_main() {
   if [[ -f $state/config && $(cat "$state/config") != "$config" ]]; then fail "Use the original CODEX_HOME"; fi
   case ${1:-} in
     --uninstall) uninstall; return ;;
-    --local) source_dir=$(pwd -P) ;;
+    --local|--package) source_dir=$(pwd -P) ;;
     "") source_dir= ;;
     *) fail "Options: --local or --uninstall" ;;
   esac
@@ -203,7 +203,11 @@ install_main() {
   local next="$stage/app"
   mkdir -p "$next/runtime/bin"
   echo "Preparing Codex Ultracode..."
-  if [[ -n $source_dir ]]; then
+  if [[ ${1:-} == --package ]]; then
+    # npx must install the selected version, including its own dependency lock.
+    cp -a "$source_dir"/{bin,docs,examples,skills,dist,web,workflows,native,install.sh,package.json,LICENSE,README.md} "$next/"
+    cp "$source_dir/dist/install-lock.json" "$next/package-lock.json"
+  elif [[ -n $source_dir ]]; then
     cp -a "$source_dir"/{bin,docs,examples,skills,src,tests,web-src,workflows,native,install.sh,package*.json,tsconfig*.json,vite.config.ts,LICENSE,README.md} "$next/"
   else
     fetch "https://codeload.github.com/$repo/tar.gz/refs/heads/main" "$stage/source.tgz"
@@ -215,9 +219,14 @@ install_main() {
   package npm npm/-/npm-11.11.0 '82gRxKrh/eY5UnNorkTFcdBQAGpgjWehkfGVqAGlJjejEtJZGGJUqjo3mbBTNbc5BTnPKGVtGPBZGhElujX5cw=='
   mv "$stage/node/bin/node" "$stage/bun/bin/bun" runtime/bin/
   export PATH="$next/runtime/bin:$bindir:$PATH"
-  echo "Building the CLI and viewer..."
-  node "$stage/npm/bin/npm-cli.js" ci --ignore-scripts --no-audit --no-fund
-  node "$stage/npm/bin/npm-cli.js" run build
+  if [[ ${1:-} == --package ]]; then
+    echo "Installing packaged CLI and viewer..."
+    node "$stage/npm/bin/npm-cli.js" ci --omit=dev --include=optional --ignore-scripts --no-audit --no-fund
+  else
+    echo "Building the CLI and viewer..."
+    node "$stage/npm/bin/npm-cli.js" ci --ignore-scripts --no-audit --no-fund
+    node "$stage/npm/bin/npm-cli.js" run build
+  fi
   chmod 755 bin/codex-default bin/codex-ultra bin/workflow install.sh dist/cli.js
   mkdir -p "$config"
   "$vendor/bin/codex" --version
@@ -227,12 +236,12 @@ install_main() {
   install -m755 "$stage/codex-exec-server-x86_64-unknown-linux-musl" "$vendor/bin/codex-exec-server"
   if dpkg --compare-versions "$(getconf GNU_LIBC_VERSION | cut -d' ' -f2)" ge 2.39; then
     echo "Installing native workflow cards..."
-    if [[ -n $source_dir && -f $source_dir/ultracode-native-linux-x64-v3.tar.gz ]]; then
-      cp "$source_dir/ultracode-native-linux-x64-v3.tar.gz" "$stage/native.tgz"
+    if [[ -n $source_dir && -f $source_dir/ultracode-native-linux-x64-v4.tar.gz ]]; then
+      cp "$source_dir/ultracode-native-linux-x64-v4.tar.gz" "$stage/native.tgz"
     else
-      fetch "https://github.com/$repo/releases/download/native-0.180.0/ultracode-native-linux-x64-v3.tar.gz" "$stage/native.tgz"
+      fetch "https://github.com/$repo/releases/download/native-0.180.0/ultracode-native-linux-x64-v4.tar.gz" "$stage/native.tgz"
     fi
-    echo "735ddb9225eafe2ca6715d6742687fdbb1ce60c0bfbf065bfe89329f339b20a7  $stage/native.tgz" | sha256sum -c -
+    echo "e808f91f8e8e50915a7c1df00d21d60526ee2371843a2a88792127166ac467bc  $stage/native.tgz" | sha256sum -c -
     tar xzf "$stage/native.tgz" native/bin/codex
     ln -s "../../$vendor/bin/codex-code-mode-host" native/bin/
     ln -s "../../$vendor/bin/codex-exec-server" native/bin/

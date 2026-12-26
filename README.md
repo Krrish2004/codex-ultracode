@@ -10,7 +10,15 @@
 
 ## Install
 
-On **x86-64 Ubuntu or Debian**, paste this into a Bash terminal.
+On **x86-64 Ubuntu or Debian** with Node.js 22.13 or newer, run one command.
+
+```bash
+npx -y codex-ultracode@latest setup
+```
+
+To remove the integration, run `npx -y codex-ultracode@latest uninstall`. Installing the npm package alone leaves your Codex configuration untouched.
+
+If you don’t have Node.js yet, use the standalone installer instead.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Krrish2004/codex-ultracode/main/install.sh | bash
@@ -42,11 +50,13 @@ Type a request like this in Codex.
 
 The built-in investigation runs read-only. Independent steps can start as soon as their inputs are ready. Reviewers can request follow-ups within the call limit. The default cap is six calls. Live requests count toward your Codex usage.
 
+In the native terminal, a finished background workflow can wake its own chat while you leave a draft in the prompt. The launcher checks the saved run before delivering the notice. Keep the session open. See [workflow hooks](docs/hooks.md) for optional approval and notification commands.
+
 ## Controls
 
 | In Codex | Action |
 | --- | --- |
-| `ultracode` in a prompt | Request parallel work for this turn. **Alt+W** ignores the keyword. |
+| `ultracode` in a prompt | Request parallel work for this turn. Use backticks for a literal mention. **Alt+W** or **Backspace** after the keyword skips it for one prompt. |
 | `/effort` | Adjust the main model’s reasoning level on the native client. **Tab** toggles Ultracode independently. **s** applies to this session. **Enter** saves the selection. |
 | **↓** then **Enter** | With an empty prompt, select the workflow below it and open that run. **↑** or **Esc** returns to the prompt. Requires the native client. |
 | `/workflows` | Open this chat’s panel under the conversation. Click a phase or agent, or use the arrows and **Enter**. **Esc** goes back. |

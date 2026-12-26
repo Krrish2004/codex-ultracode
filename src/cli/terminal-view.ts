@@ -8,7 +8,7 @@ import { currentChoice, targetName, type ModelEditor } from "./model-editor.js";
 import { formatUsage } from "../usage.js";
 import type { AgentAction, ControlState } from "./control.js";
 import type { AgentRow, Snapshot } from "./snapshot.js";
-import { hasUltracodeKeyword, type PlanSize } from "./ultracode.js";
+import { hasUltracodeKeyword, workflowRequest, type PlanSize } from "./ultracode.js";
 
 type Page = "history" | "tree" | "agent" | "result" | "logs" | "help" | "compose";
 type Filter = "all" | AgentRow["state"];
@@ -97,7 +97,7 @@ export function cycleMaxAgents(view: View) {
 }
 
 export function parallelQuestion(view: View): boolean {
-  return view.ultra || (view.keyword && !view.ignoreKeyword && hasUltracodeKeyword(view.input));
+  return view.ultra || (!view.ignoreKeyword && hasUltracodeKeyword(view.input, view.keyword));
 }
 
 function saveTarget(view: View) {
@@ -839,6 +839,10 @@ function help(size: number): Line[] {
 export function editQuestion(view: View, key: string, text = "") {
   const input = view.input;
   const cursor = view.caret ?? input.length;
+  if (key === "backspace" && !view.ultra && !view.ignoreKeyword && workflowRequest(input, cursor, view.keyword)) {
+    view.ignoreKeyword = true;
+    return;
+  }
   const units = segments.segment(input);
   const before = units.containing(cursor - 1)?.index ?? 0;
   const next = units.containing(cursor);
@@ -852,6 +856,7 @@ export function editQuestion(view: View, key: string, text = "") {
     const end = key === "delete" ? after : cursor;
     if (input.length + text.length - (end - start) > 4000) return;
     view.input = input.slice(0, start) + text + input.slice(end);
+    if (view.ignoreKeyword && !hasUltracodeKeyword(view.input)) view.ignoreKeyword = false;
     const position = start + text.length;
     const merged = segments.segment(view.input).containing(position - 1);
     view.caret = merged ? merged.index + merged.segment.length : position;
@@ -1022,7 +1027,7 @@ function runNotice(view: View): Line | undefined {
 }
 
 function keywordHint(view: View): string {
-  if (view.page !== "compose" || view.ultra || !view.keyword || !hasUltracodeKeyword(view.input)) return "";
+  if (view.page !== "compose" || view.ultra || !hasUltracodeKeyword(view.input, view.keyword)) return "";
   return view.ignoreKeyword ? "Direct this turn · Alt+W to restore" : "Workflow requested · Alt+W to ignore";
 }
 
@@ -1225,8 +1230,10 @@ export function compactFrame(view: View, columns: number, height: number, color:
       const input = textLines(prefix + view.input.slice(view.caret ?? view.input.length), size);
       const start = Math.max(0, textLines(prefix, size).length - (room - 2));
       const lines = input.slice(start, start + room - 2).map(s => {
-        const match = hasUltracodeKeyword(view.input) && mode && /\bultracode\b/i.exec(s);
-        return match ? line([s.slice(0, match.index), ink(match[0], "accent", true), s.slice(match.index + match[0].length)]) : line(s);
+        const match = mode && hasUltracodeKeyword(view.input) && workflowRequest(s.slice(s.startsWith("› ") ? 2 : 0), undefined, view.keyword);
+        if (!match) return line(s);
+        const at = match.index + (s.startsWith("› ") ? 2 : 0);
+        return line([s.slice(0, at), ink(match[0], "accent", true), s.slice(at + match[0].length)]);
       });
       items = [rule, ...lines, rule];
       title += " · " + usage(view);

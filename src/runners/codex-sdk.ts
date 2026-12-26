@@ -62,6 +62,13 @@ export class CodexSdkAgentRunner implements WorkflowAgentRunner {
 
   constructor(private readonly options: CodexSdkAgentRunnerOptions = {}) {}
 
+  canRetryRateLimit(call: WorkflowAgentCall): boolean {
+    const thread = this.threadOptions(call, this.options.cwd ?? process.cwd());
+    const noMcp = call.definition?.readOnly || this.options.mcp === false || call.options.access?.mcp === false;
+    return thread.sandboxMode === "read-only" && thread.approvalPolicy === "never" &&
+      thread.networkAccessEnabled === false && !!noMcp;
+  }
+
   resolveOptions(options: WorkflowAgentOptions, choice: AgentChoice): WorkflowAgentOptions {
     return resolveBackendOptions(options, "codex", this.options.model, this.options.modelReasoningEffort, choice);
   }
@@ -307,7 +314,7 @@ async function runTurn(thread: Thread, prompt: string, options: TurnOptions, onM
       if (event.type === "turn.started") finalResponse = "";
       else if (event.type === "item.completed" && event.item.type === "agent_message") finalResponse = event.item.text;
       else if (event.type === "turn.completed") usage = event.usage;
-      else if (event.type === "turn.failed") throw new Error(event.error.message);
+      else if (event.type === "turn.failed") throw new Error(event.error.message, { cause: event.error });
     }
     return { finalResponse, usage };
   } finally {

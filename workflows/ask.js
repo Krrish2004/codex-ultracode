@@ -11,6 +11,8 @@ const request = 'Work read-only. Never launch subagents or workflows. Report evi
 // Long reports go to a file. Later agents get the opening and its path, and can open the rest.
 const REPORT_LIMIT = 6000
 const REVIEW_BATCH_SIZE = 5
+// Allow roughly 1,000 output tokens each for the optional audit and final answer.
+const COVERAGE_HEADROOM = 2000
 const reportLimit = count => Math.min(REPORT_LIMIT, Math.floor(48_000 / count))
 const shorten = (report, limit = REPORT_LIMIT) => report.length > limit ? handoff(report, { limit }) : report
 const text = value => typeof value === 'string' ? value.trim() : ''
@@ -33,7 +35,7 @@ if (!Number.isInteger(maxAgents) || maxAgents < 4 || maxAgents > 64) {
 const taskLimit = maxAgents - 3
 const maxPlanLength = 65_536
 const maxQuestionLength = 240
-const reservedPhases = new Set(['plan', 'verify', 'repair', 'recheck', 'synthesize'])
+const reservedPhases = new Set(['plan', 'verify', 'repair', 'recheck', 'coverage', 'synthesize'])
 const taskKinds = new Set(['investigate', 'design', 'decision'])
 const taskId = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$/
 const controls = /[\x00-\x1f\x7f-\x9f]/
@@ -84,8 +86,13 @@ function orderTasks(tasks) {
 }
 
 function adaptiveTasks(plan) {
-  if (!hasFields(plan, ['phases']) || !Array.isArray(plan.phases) || !plan.phases.length) {
+  if (!(hasFields(plan, ['phases']) || hasFields(plan, ['phases', 'coverage'])) || !Array.isArray(plan.phases) || !plan.phases.length) {
     throw new Error('plan must contain named phases')
+  }
+  const coverage = plan.coverage === undefined ? [] : plan.coverage
+  if (!Array.isArray(coverage) || coverage.length > 12 ||
+      coverage.some(item => !boundedText(item, maxQuestionLength))) {
+    throw new Error('invalid coverage criteria')
   }
   const phaseNames = new Set(reservedPhases)
   const tasks = []
@@ -99,7 +106,7 @@ function adaptiveTasks(plan) {
     phaseNames.add(name.toLowerCase())
     for (const value of entry.tasks) tasks.push(validateTask(value, name))
   }
-  return orderTasks(tasks)
+  return { tasks: orderTasks(tasks), coverage: [...new Set(coverage.map(text))] }
 }
 
 function parsePlan(value) {
@@ -119,7 +126,7 @@ function parsePlan(value) {
     return { questions: [...new Set(questions)].slice(0, 3) }
   }
   try {
-    return { tasks: adaptiveTasks(parsed) }
+    return adaptiveTasks(parsed)
   } catch (error) {
     return { issue: error.message }
   }
@@ -227,7 +234,9 @@ async function resolveGaps(reviews, findings, available) {
 
   // Repair evidence postdates the original review, even for a single batch.
   let recheck = null
+  let calls = selected.length
   if (evidence.length && selected.length < available) {
+    calls++
     phase('Recheck')
     recheck = await shorten(text(await agent(request +
       'Independently check each new report against primary sources. Resolve disagreements across reviews. ' +
@@ -237,15 +246,53 @@ async function resolveGaps(reviews, findings, available) {
   if (!recheck && evidence.length) {
     issues.push('Repair evidence for ' + evidence.map(item => item.taskId).join(', ') + ' remains unverified.')
   }
-  return { repairs, recheck, issues }
+  return { repairs, recheck, issues, calls }
 }
 
-async function answerFromPlan(nodes) {
+// The planner can request one independent, cross-batch check. Existing repairs have priority.
+async function auditCoverage(criteria, evidence, available, gaps) {
+  if (!criteria.length) return []
+  if (available < 1 || budget.remaining() < COVERAGE_HEADROOM) {
+    gaps.push('Budget left no room for an independent coverage check.')
+    return []
+  }
+  phase('Coverage')
+  const raw = await agent(request +
+    'Act as an adversarial reviewer. Compare the original request with all reports and reviews. ' +
+    'Look for counterexamples, contradictions and omissions, including requirements the plan missed. ' +
+    'Check primary sources. Return only JSON with one verdict per criterion in order, ' +
+    'plus any missed requirements as a single string (empty if none): ' +
+    '{"checks":[{"supported":true,"reason":"concise evidence with citation"}],"omissions":""}. ' +
+    'Use false for disputed or unsupported criteria. Keep each reason and omissions under 500 characters.\n' +
+    evidenceFrom({ criteria, ...evidence }), { ...decision, label: 'Challenge coverage across reports' })
+  let audit
+  try {
+    audit = JSON.parse(text(raw))
+  } catch {
+    log('Coverage check returned invalid JSON.')
+  }
+  if (!hasFields(audit, ['checks', 'omissions']) || typeof audit.omissions !== 'string' ||
+      audit.omissions.length > 500 || controls.test(audit.omissions) ||
+      !Array.isArray(audit.checks) || audit.checks.length !== criteria.length ||
+      audit.checks.some(item => !hasFields(item, ['supported', 'reason']) ||
+        typeof item.supported !== 'boolean' || !boundedText(item.reason, 500))) {
+    gaps.push('Independent coverage check was incomplete or invalid.')
+    return []
+  }
+  if (text(audit.omissions)) gaps.push('Possible omission: ' + text(audit.omissions))
+  return audit.checks.map((item, index) => {
+    const criterion = criteria[index]
+    if (!item.supported) gaps.push('Unconfirmed: ' + criterion + ' — ' + item.reason)
+    return { criterion, ...item }
+  })
+}
+
+async function answerFromPlan(nodes, criteria) {
   const findings = await investigatePlan(nodes)
   // One call went to the planner. Keep the final call for synthesis, even when reviews request more work.
   const available = maxAgents - 2 - findings.filter(item => item.status !== 'skipped').length
   const reviews = await verifyBatches(findings, available)
-  const { repairs, recheck, issues } = await resolveGaps(reviews, findings, available - reviews.length)
+  const { repairs, recheck, issues, calls } = await resolveGaps(reviews, findings, available - reviews.length)
   if (![...findings, ...repairs].some(item => item.report)) throw new Error(noFindingsMessage)
 
   const gaps = findings.filter(item => item.status !== 'completed')
@@ -257,12 +304,14 @@ async function answerFromPlan(nodes) {
     if (issue) gaps.push(issue)
   }
   gaps.push(...issues)
+  const evidence = { findings, reviews, repairs, recheck }
+  const coverage = await auditCoverage(criteria, evidence, available - reviews.length - calls, gaps)
   phase('Synthesize')
   const answer = text(await agent(request +
     'Answer concisely using supported findings. Cite primary sources. Reconcile overlapping reports and ' +
     'contradictions across batches. Flag gaps, disagreements and unverified evidence. Repairs came after ' +
     'the initial reviews. Only a recheck can corroborate them. Do not claim to have changed anything.\n' +
-    evidenceFrom({ findings, reviews, repairs, recheck, gaps }),
+    evidenceFrom({ ...evidence, criteria, coverage, gaps }),
     { ...decision, label: 'Write the answer' }))
 
   const fallback = [
@@ -284,12 +333,14 @@ const plan = await agent(request +
   'The hard limit is ' + taskLimit + ' tasks total, with unique IDs and phase names. ' +
   'Use kind "design" for developing approaches and "decision" for resolving tradeoffs. ' +
   'Use "investigate" for source and evidence gathering. Use only necessary dependencies, by task ID. ' +
-  'Do not name phases Plan, Verify, Repair, Recheck, or Synthesize. Keep questions under 240 characters. ' +
+  'Do not name phases Plan, Verify, Repair, Recheck, Coverage, or Synthesize. Keep questions under 240 characters. ' +
+  'For multi-part requests or consequential decisions, add a top-level "coverage" array of up to 12 ' +
+  'short, concrete acceptance criteria (under 240 characters each) and reserve one extra agent for an adversarial audit. ' +
   'Aim for one verifier per five tasks, plus the planner and final author, within the total budget. Leave room for targeted follow-ups if likely.' +
   (args.design ? ' Address design decisions explicitly.' : ''),
   { ...decision, label: 'Identify questions' })
 const parsed = parsePlan(plan)
-if (parsed.tasks) return await answerFromPlan(parsed.tasks)
+if (parsed.tasks) return await answerFromPlan(parsed.tasks, parsed.coverage)
 
 const proposed = parsed.questions ?? []
 const fallbackQuestions = [

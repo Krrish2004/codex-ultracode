@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { readAgentSettings } from "../agent-settings.js";
+import { readAgentSettings, type AgentSettings } from "../agent-settings.js";
 import { atomicWriteFile } from "../atomic-file.js";
 import { WorkflowInputError } from "../errors.js";
 import { parseWorkflowScript } from "../parser.js";
@@ -24,12 +24,19 @@ return await agent(args.prompt, {
   schema: { type: 'object', required: ['script'], additionalProperties: false, properties: { script: { type: 'string' } } },
 })`;
 
+/** Parse as data only. Passing strict checks is not permission to execute a draft. */
+export function validateDraft(script: string) {
+  const { meta } = parseWorkflowScript(script);
+  assertStrictScript(script);
+  return { script, name: meta.name };
+}
+
 /** Asks one agent for a script and returns it only once it parses and passes the strict check. */
 export async function composeScript(
-  task: string, runner: WorkflowAgentRunner | WorkflowRunnerResolver, cwd: string, signal?: AbortSignal,
+  task: string, runner: WorkflowAgentRunner | WorkflowRunnerResolver, cwd: string, signal?: AbortSignal, settings?: AgentSettings,
 ): Promise<{ script: string; name: string; usage: string }> {
   const guide = await readFile(guidePath, "utf8");
-  const { autoCompactTokens } = await readAgentSettings(cwd);
+  const agentSettings = settings ?? await readAgentSettings(cwd);
   const request = "Write one workflow script for the task below, following the guide in the shared context. Look at the project " +
     "first when that helps you choose what to split up. The script runs in strict mode with read-only agents. Do not set " +
     "provider or model. Adapt the check recipes to this task, or use a patterns helper when it fits as is. " +
@@ -39,16 +46,14 @@ export async function composeScript(
   let usage = EMPTY_USAGE;
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     const run = await runWorkflow<{ script: string } | null>(COMPOSE, {
-      ...(autoCompactTokens !== undefined && { agentSettings: { autoCompactTokens } }),
+      agentSettings,
       args: { guide, prompt: request + problem }, runner, cwd, ...(signal ? { signal } : {}),
     });
     usage = addUsage(usage, run.usage);
     const script = run.result?.script;
     if (!script) throw new Error(run.failures[0]?.error ?? "no script was returned");
     try {
-      const { meta } = parseWorkflowScript(script);
-      assertStrictScript(script);
-      return { script, name: meta.name, usage: formatUsage(usage) };
+      return { ...validateDraft(script), usage: formatUsage(usage) };
     } catch (error) {
       problem = `\n\nYour last script was rejected: ${error instanceof Error ? error.message : String(error)}\nLast script:\n${script}`;
     }
@@ -92,7 +97,7 @@ export async function composeCommand(task: string, flags: RunFlags & { run?: boo
   let file: string;
   let approved = false;
   try {
-    const { script, name, usage } = await composeScript(request.task, await readOnlyRunner(cwd, flags), cwd, abort.signal);
+    const { script, name, usage } = await composeScript(request.task, await readOnlyRunner(cwd, flags), cwd, abort.signal, flags.agentSettings);
     const hash = createHash("sha256").update(script).digest("hex").slice(0, 12);
     file = path.join(workflowDataDir(), "scripts", `${name.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 60)}-${hash}.js`);
     await atomicWriteFile(file, script);

@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { consumeKeywordSuppression, hasUltracodeKeyword, ProjectMode } from "../src/cli/ultracode.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { mkdir, mkdtemp, rm, readFile, writeFile } from "node:fs/promises";
@@ -130,4 +132,38 @@ test("session toggles follow the chat across /new within a launcher", async t =>
   assert.equal((await mode("one", "status")).enabled, true);
   await mode("two", "session", "off");
   assert.equal((await mode("one", "status")).enabled, true);
+});
+
+test("one-turn requests skip code examples and descriptive or negative workflow mentions", () => {
+  for (const prompt of ["`ultracode`", "```ts\nconst x = `ultracode`\n```", "do not run a workflow",
+    "How do I use a workflow?", "`use a workflow`", "ultracoder", "my_ultracode"]) {
+    assert.equal(hasUltracodeKeyword(prompt), false, prompt);
+  }
+  for (const prompt of ["`ultracode` then ULTRACODE!", "Use a workflow", "Can you run a workflow?",
+    "Please start a dynamic workflow", "Check this, then run a workflow"]) {
+    assert.equal(hasUltracodeKeyword(prompt), true, prompt);
+  }
+});
+
+test("composer suppression is consumed only by the matching chat and submitted prompt", async (t) => {
+  const runtime = await mkdtemp(path.join(tmpdir(), "ultra-suppression-"));
+  t.after(() => rm(runtime, { recursive: true, force: true }));
+  const previous = process.env;
+  process.env = { ...previous, CODEX_ULTRA_RUNTIME: runtime, CODEX_THREAD_ID: "first" };
+  t.after(() => { process.env = previous; });
+  await writeFile(path.join(runtime, "project"), runtime);
+  const task = "ultracode review";
+  const digest = createHash("sha256").update("first\0" + task).digest("hex");
+  await writeFile(path.join(runtime, "suppress-" + digest + ".pending"), "");
+  assert.equal(consumeKeywordSuppression("different prompt"), false);
+  process.env.CODEX_THREAD_ID = "second";
+  assert.equal(consumeKeywordSuppression(task), false);
+  process.env.CODEX_THREAD_ID = "first";
+  assert.equal(consumeKeywordSuppression(" " + task), true);
+  assert.equal(new ProjectMode(runtime, runtime).keywordIgnored(), true);
+  process.env.CODEX_THREAD_ID = "second";
+  assert.equal(new ProjectMode(runtime, runtime).keywordIgnored(), false);
+  process.env.CODEX_THREAD_ID = "first";
+  assert.equal(consumeKeywordSuppression(task), false);
+  assert.equal(new ProjectMode(runtime, runtime).keywordIgnored(), false);
 });

@@ -12,6 +12,7 @@ import { PiCliAgentRunner, type PiCliAgentRunnerOptions } from "../runners/pi-cl
 import type { SandboxMode, ThreadOptions } from "@openai/codex-sdk";
 import { defaultWorkflowDirs, WorkflowController } from "../controller.js";
 import { WorkflowAbortError, WorkflowInputError } from "../errors.js";
+import { cliHooks, WorkflowHooks } from "../hooks.js";
 import { parseWorkflowScript } from "../parser.js";
 import { assertStrictScript } from "../strict.js";
 import { FileRunStore, type RunnerConfig, type RunRecord } from "../run-store.js";
@@ -309,12 +310,17 @@ async function executeRun(
   let runner: WorkflowAgentRunner | WorkflowRunnerResolver;
   let loadedConfig: LoadedProviderConfig | undefined;
   let numericOptions: ControllerNumericOptions;
+  let hooks: WorkflowHooks | undefined;
   try {
     // Validate every numeric/enum-shaped flag up front, before anything is persisted (the run record,
     // the events file, the viewer) — a usage error here must exit cleanly with no side effects, rather
     // than surfacing mid-run as an unhandled throw that leaves an orphaned "running" record (see D1).
     parseAgentTimeoutFlag(flags["agent-timeout"]); // throws on a negative value
     numericOptions = parseControllerNumericFlags(flags);
+    hooks = await WorkflowHooks.start(runId, cwd, {
+      name: input.name ?? options.resumeRecord?.name, scriptPath: input.scriptPath,
+      strict, resume: !!options.resumeRecord, implementation: !!options.implementation, ...numericOptions,
+    });
     flags = { ...flags, agentSettings: flags.agentSettings ?? await readAgentSettings(cwd) };
     loadedConfig = await loadProviderConfigForRun(cwd, dataDir, flags, options.implementation !== undefined);
     if (loadedConfig) {
@@ -327,6 +333,7 @@ async function executeRun(
     runner = buildAgentRunnerResolver(cwd, flags, dataDir, loadedConfig);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    await hooks?.finish("failed");
     // A config path inherited from the run record (not typed by the user this invocation) gets a
     // message that says so, rather than the generic "--config file not found" (which implies --config
     // was passed here).
@@ -345,6 +352,7 @@ async function executeRun(
   try {
     runLock = await acquireRunLock(runsPath, runId);
   } catch (error) {
+    await hooks?.finish("failed");
     process.stderr.write(`error: ${error instanceof Error ? error.message : String(error)}\n`);
     return 1;
   }
@@ -477,11 +485,12 @@ async function executeRun(
       const calls = [...agentCalls.values()];
       const partial = calls.some(call => call.state === "failed" || call.state === "skipped");
       const state = event.status === "completed" && partial ? "partial" : String(event.status);
+      await hooks?.finish(state);
       // A footer update must never change the recorded outcome of a finished run.
       await recordFinish(cwd, String(event.name ?? baseRecord.name), state, startedAt,
         calls.filter(call => call.state !== "started").length, calls.length,
         usage.input + usage.output, runId).catch(() => {});
-      if (notify) await notifyFinished(baseRecord.name, runId, String(event.status));
+      if (notify) await notifyFinished(baseRecord.name, runId, state);
     };
 
     // Ctrl-C handling: the first signal aborts the workflow (the runtime winds down in-flight Codex
@@ -557,9 +566,9 @@ async function executeRun(
         ...(strict ? { strict } : {}),
         ...(implementation ? { bunPath: "bun" } : flags.bun ? { bunPath: flags.bun } : {}),
       });
-      const { scriptPath: completedPath, ...completed } = await controller.run({
+      const { scriptPath: completedPath, ...completed } = await cliHooks.run(hooks ?? null, () => controller.run({
         ...input, deferScriptSnapshot: protectPriorRecordOnFailure,
-      });
+      }));
       const outputPath = snapshotRecord ? snapshotRecord.scriptPath : completedPath;
       const output = {
         ...completed,
@@ -641,6 +650,7 @@ async function executeRun(
       return finishViewer(server, viewerUrl, runId, 1);
     }
   } finally {
+    await hooks?.finish("failed"); // Setup may fail before the event stream opens.
     await releaseRunLock();
   }
 }

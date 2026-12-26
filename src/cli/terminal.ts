@@ -349,7 +349,7 @@ export async function terminal(cwd: string, target?: string, args?: string[], fu
     }
     if (view.page === "compose") {
       view.message = "";
-      if (key.meta && name === "w" && view.keyword && !view.ultra && hasUltracodeKeyword(view.input)) {
+      if (key.meta && name === "w" && !view.ultra && hasUltracodeKeyword(view.input, view.keyword)) {
         view.ignoreKeyword = !view.ignoreKeyword;
       } else if (name === "escape") navigate(view, "history");
       else if (name === "tab") view.design = !view.design;
