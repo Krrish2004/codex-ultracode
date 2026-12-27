@@ -177,6 +177,7 @@ uninstall() {
 
 install_main() {
   [[ $(uname -sm) == "Linux x86_64" ]] || fail "Requires x86-64 Linux. See docs/installation.md."
+  [[ ! -f $app/.portable.json ]] || fail "Uninstall the portable integration before native setup."
   mkdir -p "$state/original" "$bindir"
   exec 9>"$state/lock"
   flock -n 9 || fail "An installation is already running"
@@ -205,8 +206,12 @@ install_main() {
   echo "Preparing Codex Ultracode..."
   if [[ ${1:-} == --package ]]; then
     # npx must install the selected version, including its own dependency lock.
-    cp -a "$source_dir"/{bin,docs,examples,skills,dist,web,workflows,native,install.sh,package.json,LICENSE,README.md} "$next/"
-    cp "$source_dir/dist/install-lock.json" "$next/package-lock.json"
+    cp -a "$source_dir"/{bin,docs,examples,skills,src,web-src,tsconfig.json,tsconfig.web.json,vite.config.ts,workflows,native,install.sh,package.json,LICENSE,README.md} "$next/"
+    if [[ -f $source_dir/package-lock.json ]]; then
+      cp "$source_dir/package-lock.json" "$next/package-lock.json"
+    else
+      cp "$source_dir/dist/install-lock.json" "$next/package-lock.json"
+    fi
   elif [[ -n $source_dir ]]; then
     cp -a "$source_dir"/{bin,docs,examples,skills,src,tests,web-src,workflows,native,install.sh,package*.json,tsconfig*.json,vite.config.ts,LICENSE,README.md} "$next/"
   else
@@ -219,14 +224,9 @@ install_main() {
   package npm npm/-/npm-11.11.0 '82gRxKrh/eY5UnNorkTFcdBQAGpgjWehkfGVqAGlJjejEtJZGGJUqjo3mbBTNbc5BTnPKGVtGPBZGhElujX5cw=='
   mv "$stage/node/bin/node" "$stage/bun/bin/bun" runtime/bin/
   export PATH="$next/runtime/bin:$bindir:$PATH"
-  if [[ ${1:-} == --package ]]; then
-    echo "Installing packaged CLI and viewer..."
-    node "$stage/npm/bin/npm-cli.js" ci --omit=dev --include=optional --ignore-scripts --no-audit --no-fund
-  else
-    echo "Building the CLI and viewer..."
-    node "$stage/npm/bin/npm-cli.js" ci --ignore-scripts --no-audit --no-fund
-    node "$stage/npm/bin/npm-cli.js" run build
-  fi
+  echo "Building the CLI and viewer..."
+  node "$stage/npm/bin/npm-cli.js" ci --include=dev --include=optional --ignore-scripts --no-audit --no-fund
+  node "$stage/npm/bin/npm-cli.js" run build
   chmod 755 bin/codex-default bin/codex-ultra bin/workflow install.sh dist/cli.js
   mkdir -p "$config"
   "$vendor/bin/codex" --version

@@ -87,6 +87,10 @@ async function socketPath(dataDir: string, runId: string, create: boolean): Prom
   let dir = path.join(root, "control");
   if (Buffer.byteLength(path.join(dir, name)) > MAX_PATH_BYTES) {
     dir = path.join(tmpdir(), "codex-workflow-" + uid);
+    // macOS commonly has a per-user TMPDIR longer than the socket limit.
+    if (process.platform === "darwin" && Buffer.byteLength(path.join(dir, name)) > MAX_PATH_BYTES) {
+      dir = path.join("/tmp", "codex-workflow-" + uid);
+    }
   }
   const endpoint = path.join(dir, name);
   if (Buffer.byteLength(endpoint) > MAX_PATH_BYTES) throw new Error("Workflow control socket path is too long");

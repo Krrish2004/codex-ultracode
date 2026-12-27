@@ -20,7 +20,7 @@ function checkpoint() {
 }
 
 async function temporaryHome(t: TestContext): Promise<string> {
-  const home = await mkdtemp(path.join(tmpdir(), "workflow-control-"));
+  const home = await mkdtemp(path.join(process.platform === "darwin" ? "/tmp" : tmpdir(), "workflow-control-"));
   t.after(() => rm(home, { recursive: true, force: true }));
   return home;
 }

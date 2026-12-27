@@ -5,6 +5,8 @@ description: Run a one-off Ultracode investigation, design review, implementatio
 
 # Ultracode
 
+On Windows use PowerShell `& "$HOME/.local/bin/codex-workflow.cmd"` in place of the Unix executable in these examples. Portable installs use the skill or MCP tools directly. The slash commands and integrated terminal panels require the optional native Linux launcher.
+
 Use `codex-workflow agents compact` to read the project auto-compaction threshold (default 400000 tokens). When requested, use `agents compact N` to change it or `agents compact default` to reset. Per-run MCP settings support `autoCompactTokens`. Preserve it when replacing model settings.
 
 To choose Codex workflow subagents, read `agent_settings` or `codex-workflow agents show`. Preserve user preferences. Use `agentSettings` on MCP ask/run_workflow or `--agent-settings` on CLI ask/run/implement/resume for a one-run replacement, for example `{"all":{"model":"gpt-6.2-sol","effort":"high"},"agents":{"phase:Verify":{"model":"gpt-6.3-astra","effort":"xhigh"},"2":{"effort":"medium"}}}`. Rules apply per field from all to phase to label to one-based call number. Only save project changes when requested. Use **m** or **F2** in the workflow panel. Click phases or agents, scroll with the wheel and right-click to go back. Separate native Codex delegations use their own spawn controls.

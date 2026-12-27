@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Krrish2004/codex-ultracode/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Krrish2004/codex-ultracode/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-46b99a)](LICENSE)
-[![Platform](https://img.shields.io/badge/Linux-x86__64-33465c)](docs/installation.md)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-33465c)](docs/installation.md)
 
 **Run parallel agents from your usual Codex prompt.** Give Codex a task, inspect each agent’s evidence as it arrives, and get one answer with any unresolved questions called out.
 
@@ -10,23 +10,17 @@
 
 ## Install
 
-On **x86-64 Ubuntu or Debian** with Node.js 22.13 or newer, run one command.
+With **Node.js 22.13+ and npm** on Windows, macOS or Linux (x64 or ARM64), run
 
-```bash
-npx -y codex-ultracode@latest setup
+```sh
+npx -y --package=https://codeload.github.com/Krrish2004/codex-ultracode/tar.gz/main codex-ultracode setup
 ```
 
-To remove the integration, run `npx -y codex-ultracode@latest uninstall`. Installing the npm package alone leaves your Codex configuration untouched.
+Setup builds the CLI and web viewer on your machine, installs the matching Bun runtime, checks a five-agent offline demo, and registers both skills and the MCP server. Open a new Codex chat and use `$ultracode` followed by your task. If you need to sign in, run `codex login`. Terminal commands live in `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows).
 
-If you don’t have Node.js yet, use the standalone installer instead.
+Repeat the command to update. Remove the integration with `npx -y --package=https://codeload.github.com/Krrish2004/codex-ultracode/tar.gz/main codex-ultracode uninstall`. [Installation details and platform limits](docs/installation.md)
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/Krrish2004/codex-ultracode/main/install.sh | bash
-```
-
-Open a new terminal and run **`codex`**. Sign in on first use. The installer sets up the CLI, pinned runtimes, workflow skills, MCP server, status line and viewer. It can prompt for sudo to install tmux or OpenSSL. Native chat enhancements require a matching Codex version and glibc 2.39 or later.
-
-Run the same command to update. [Installation details and removal](docs/installation.md) · [Inspect the installer](install.sh)
+**Optional native terminal integration** on x86-64 Ubuntu or Debian uses `npx -y --package=https://codeload.github.com/Krrish2004/codex-ultracode/tar.gz/main codex-ultracode setup --native` on a fresh install. The integrated panels, slash commands and keyboard shortcuts shown below require this launcher. Existing native installs keep their launcher when updated.
 
 ## Watch the demo
 
@@ -44,7 +38,7 @@ codex-workflow demo --tui
 
 Type a request like this in Codex.
 
-> ultracode: Trace how a failed request is retried. Have one agent follow the client, another check the server, and a reviewer verify both against the tests. Cite the files and flag anything uncertain.
+> $ultracode Trace how a failed request is retried. Have one agent follow the client, another check the server, and a reviewer verify both against the tests. Cite the files and flag anything uncertain.
 
 ![Plan the task, investigate in parallel, verify the evidence and synthesize one answer](docs/images/pipeline.svg)
 

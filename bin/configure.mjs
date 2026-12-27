@@ -29,12 +29,16 @@ if (!globalThis.Bun) {
 
 const configPath = join(configHome, "config.toml");
 const serverName = "codex-workflow";
-const command = join(homedir(), ".local", "bin", serverName);
-const server = { command, args: ["mcp"] };
+// Start Node directly on Windows. MCP clients cannot exec a .cmd shim.
+const command = process.platform === "win32" ? "node" : join(homedir(), ".local", "bin", serverName);
+const args = process.platform === "win32"
+  ? [join(homedir(), ".local", "share", "codex-dynamic-workflows", "bin", "portable-cli.mjs"), "mcp"]
+  : ["mcp"];
+const server = { command, args };
 const provider = { server: serverName, tool: "workflow_footer" };
 const marker = " # Managed by codex-workflow configure";
 const serverHeader = `[mcp_servers.${serverName}]${marker}`;
-const serverLines = [`command = ${JSON.stringify(command)}${marker}`, `args = ["mcp"]${marker}`];
+const serverLines = [`command = ${JSON.stringify(command)}${marker}`, `args = ${JSON.stringify(args)}${marker}`];
 const tuiHeader = `[tui]${marker}`;
 const providerLine = `status_line_provider = { server = "${serverName}", tool = "workflow_footer" }${marker}`;
 const dottedProviderLine = `tui.${providerLine}`;

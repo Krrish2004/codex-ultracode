@@ -1,17 +1,28 @@
 #!/usr/bin/env node
 import { resolve } from "node:path";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const [action, ...args] = process.argv.slice(2);
 if (action === "setup" || action === "uninstall") {
-  if (args.length) {
-    console.error("Usage: codex-ultracode setup | uninstall");
+  const native = args.length === 1 && args[0] === "--native";
+  const managed = existsSync(resolve(homedir(), ".local/share/codex-ultracode-installer/stock"));
+  if (args.length && !native) {
+    console.error("Usage: codex-ultracode setup [--native] | uninstall");
     process.exitCode = 2;
+  } else if (!native && !managed) {
+    try {
+      const { portable } = await import("./portable.mjs");
+      portable(root, action);
+    } catch (error) {
+      console.error("Ultracode:", error.message);
+      process.exitCode = 1;
+    }
   } else if (process.platform !== "linux" || process.arch !== "x64") {
-    console.error("Setup supports x86-64 Ubuntu and Debian.");
+    console.error("Native setup supports x86-64 Ubuntu and Debian.");
     process.exitCode = 1;
   } else {
     // npx prepends its own Codex dependency and project bins. Neither is

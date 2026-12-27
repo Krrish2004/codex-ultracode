@@ -1,30 +1,34 @@
 # Install Codex Ultracode
 
-On x86-64 Ubuntu 24.04 or Debian 13 with Node.js 22.13 or later, run the npm installer as your normal user.
+## Portable setup
 
-```bash
-npx -y codex-ultracode@latest setup
+Install Node.js 22.13 or later with npm, then run this command in PowerShell, Command Prompt, or a Unix shell.
+
+```sh
+npx -y --package=https://codeload.github.com/Krrish2004/codex-ultracode/tar.gz/main codex-ultracode setup
 ```
 
-This uses the CLI, viewer and dependency lock from the selected npm release. Repeat the command to update. Use `npx -y codex-ultracode@latest uninstall` to remove the integration. Running `npx -y codex-ultracode@latest --help` leaves your settings unchanged.
+The package carries TypeScript and viewer sources plus dependency locks. Setup uses npm to install build dependencies, compiles the CLI and viewer locally, and selects a prebuilt Bun runtime and Codex CLI for your operating system and CPU. It needs registry access. It does not compile Bun or Codex from Rust source. From a source checkout, run `node bin/codex-ultracode.mjs setup` with Node and npm installed.
 
-Without Node.js, use the standalone installer.
+| Platform | CPU | Portable setup |
+| --- | --- | --- |
+| Windows | x64, ARM64 | Native Node and Bun, .cmd launchers, direct Node MCP startup |
+| macOS | Intel, Apple silicon | Shell launchers and MCP |
+| Linux | x64, ARM64 | glibc or musl Bun build and shell launchers |
+
+Open a fresh Codex chat and type `$ultracode` followed by your request. The portable install keeps an existing Codex command. If none was found it provides one beside `codex-workflow`. To use the commands by name, include `~/.local/bin` on PATH. In PowerShell you can run `& "$HOME/.local/bin/codex-workflow.cmd" demo --json` directly. In a Unix shell run `"$HOME/.local/bin/codex-workflow" demo --json`. No shell profile changes are required for MCP.
+
+Portable setup does not install the custom Codex terminal frontend. Windows lacks the Unix socket controls for pause, resume and cancellation. Git worktree and patch features that require Unix permissions may also be unavailable there. Use the offline demo to check the installation without spending model credits.
+
+## Optional native terminal on x86-64 Ubuntu or Debian
+
+On a fresh installation, use `npx -y --package=https://codeload.github.com/Krrish2004/codex-ultracode/tar.gz/main codex-ultracode setup --native` for the tmux launcher and native terminal enhancements. Uninstall the portable edition first if switching. Without Node.js, the standalone Linux installer can bootstrap its own runtimes.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Krrish2004/codex-ultracode/main/install.sh | bash
 ```
 
-No GitHub login, clone, system Node installation or Rust build is required. The command runs
-the public installer from the main branch. [Review the installer](../install.sh) if you prefer
-to download it first. You need Bash, curl, standard Linux utilities (including flock, tar and
-dpkg), network access to GitHub and npm, and about 4 GB free during setup. If tmux or OpenSSL
-is missing, the installer uses apt and may ask for your sudo password.
-
-Open a new terminal to pick up PATH changes. If you have not authenticated on this PC, run
-`codex login`. Open your project folder and run `codex`. For an existing conversation use
-`codex resume`. The installer does not transfer credentials or projects between machines.
-
-## Start here
+This Linux installer needs Bash, curl, flock, tar, dpkg, access to GitHub and npm, and about 4 GB free. It may ask for sudo to install tmux or OpenSSL. Open a new terminal and run `codex`. Sign in on first use.
 
 - Type `/effort`, press **Tab**, then **s** to enable Ultracode for this session or **Enter** to
   save the project preference. Use ←/→ or the mouse to adjust main model effort on the native client. The standalone editor controls workflow defaults.
@@ -62,18 +66,15 @@ Run the same installation command to update. Finish any active workflows before 
 The installer stages and checks a fresh build before replacing the previous application.
 Existing Codex login, unrelated TOML settings and workflow history are preserved.
 Conflicting registrations are reported instead of silently replacing a different server or footer.
-The installer records original files in `~/.local/share/codex-ultracode-installer/original`.
-Keep this directory until you uninstall.
+Use the same CODEX_HOME for setup, updates and uninstall. Run
 
-```bash
-~/.local/share/codex-dynamic-workflows/install.sh --uninstall
+```sh
+npx -y --package=https://codeload.github.com/Krrish2004/codex-ultracode/tar.gz/main codex-ultracode uninstall
 ```
 
-The uninstaller restores saved commands and skills, removes its own configuration entries and
-PATH lines, and retains your conversations and workflow records. Restart the shell afterwards.
-If you set CODEX_HOME when installing, use the same value when updating or removing.
+The portable installer checks its command and skill files before replacing or removing them. Move conflicting files aside and retry. It leaves workflow history and unrelated Codex settings in place. The native installer saves originals under `~/.local/share/codex-ultracode-installer/original` and restores them on removal. Without npm, remove the native edition with `~/.local/share/codex-dynamic-workflows/install.sh --uninstall`.
 
-## What runs where
+## Native installation layout
 
 | Location | Contents |
 | --- | --- |
