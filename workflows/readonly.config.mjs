@@ -1,5 +1,6 @@
 const readOnly = {
   backend: "codex",
+  reasoning: "medium",
   sandbox: "read-only",
   approval: "never",
   networkAccess: false,
@@ -15,7 +16,8 @@ const readOnly = {
 export default {
   default: "codex",
   providers: {
-    codex: { ...readOnly, model: "gpt-6.2-sol", reasoning: "high" },
-    verify: { ...readOnly, model: "gpt-6.3-astra", reasoning: "xhigh" },
+    codex: { ...readOnly, model: "gpt-6.2-sol" },
+    plan: { ...readOnly, model: "gpt-6.3-astra" },
+    verify: { ...readOnly, model: "gpt-6.2-sol" },
   },
 };

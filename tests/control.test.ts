@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readdir, rm, stat } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -11,7 +11,7 @@ import { ScriptedAgentRunner, WorkflowAbortError, WorkflowController } from "../
 
 const runId = "wf_controls";
 const meta = "export const meta = { name: 'control', description: 'Exercise scheduling' }\n";
-const options = { skip: process.platform === "win32", timeout: 8000 };
+const options = { timeout: process.platform === "win32" ? 45000 : 8000 };
 
 function checkpoint() {
   let resolve!: () => void;
@@ -37,9 +37,9 @@ test("controls work across processes, isolate runs and remove the socket on clos
     assert.equal(stdout.trim(), "paused");
     assert.equal(await controlRun(home, runId, "status"), "paused");
     await assert.rejects(controlRun(home, "different", "continue"));
-    await assert.rejects(openControl(home, runId, () => {}), /EADDRINUSE/);
+    await assert.rejects(openControl(home, runId, () => {}), /EADDRINUSE|EACCES/);
     assert.equal(await controlRun(home, runId, "continue"), "running");
-    assert.equal((await stat(path.join(home, "control"))).mode & 0o077, 0);
+    if (process.platform !== "win32") assert.equal((await stat(path.join(home, "control"))).mode & 0o077, 0);
   } finally {
     await control.close();
   }
@@ -123,7 +123,7 @@ test("cancel releases paused calls, signals only once, and cannot be undone", op
   }
 });
 
-test("controls refuse a shared directory and handle a long data path", options, async (t) => {
+test("controls refuse a shared directory and handle a long data path", { ...options, skip: process.platform === "win32" }, async (t) => {
   const home = await temporaryHome(t);
   const shared = path.join(home, "control");
   await mkdir(shared);
@@ -139,7 +139,7 @@ test("controls refuse a shared directory and handle a long data path", options, 
   }
 });
 
-test("a resumed run can reclaim the stale socket of a crashed process", options, async (t) => {
+test("a resumed run can reclaim the endpoint of a crashed process", options, async (t) => {
   const home = await temporaryHome(t);
   await promisify(execFile)(process.execPath, [
     "--import", "tsx", "--input-type=module", "-e",
@@ -149,11 +149,44 @@ test("a resumed run can reclaim the stale socket of a crashed process", options,
   const control = await openControl(home, runId, () => {});
   try {
     assert.equal(await controlRun(home, runId, "pause"), "paused");
-    await assert.rejects(controlRun(home, runId, "invalid" as "status"), /Invalid workflow control response/);
+    await assert.rejects(controlRun(home, runId, "invalid" as "status"), /Invalid workflow (?:control|IPC) response/);
     const pending = assert.rejects(control.waitUntilRunning(new AbortController().signal), WorkflowAbortError);
     await control.close();
     await pending;
   } finally {
     await control.close();
   }
+});
+
+test("controls check the launcher's project and thread when a run has an owner", options, async (t) => {
+  const home = await temporaryHome(t);
+  const runtime = await temporaryHome(t);
+  const otherProject = await temporaryHome(t);
+  const keys = ["CODEX_ULTRA_RUNTIME", "CODEX_THREAD_ID"] as const;
+  const before = keys.map(key => process.env[key]);
+  t.after(() => {
+    keys.forEach((key, index) => {
+      const value = before[index];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    });
+  });
+  const dir = path.join(home, "runs");
+  await mkdir(dir, { mode: 0o700 });
+  await writeFile(path.join(dir, runId + ".json"), JSON.stringify({
+    runId, cwd: home, workflowSession: "thread:owner",
+  }), { mode: 0o600 });
+  await writeFile(path.join(runtime, "project"), home, { mode: 0o600 });
+  process.env.CODEX_ULTRA_RUNTIME = runtime;
+  process.env.CODEX_THREAD_ID = "owner";
+  const control = await openControl(home, runId, () => assert.fail("unexpected cancellation"));
+  t.after(() => control.close());
+  assert.equal(await controlRun(home, runId, "pause"), "paused");
+  process.env.CODEX_THREAD_ID = "foreign";
+  await assert.rejects(controlRun(home, runId, "cancel"), /identity/i);
+  process.env.CODEX_THREAD_ID = "owner";
+  await writeFile(path.join(runtime, "project"), otherProject);
+  await assert.rejects(controlRun(home, runId, "cancel"), /identity/i);
+  await writeFile(path.join(runtime, "project"), home);
+  assert.equal(await controlRun(home, runId, "status"), "paused");
 });

@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
-import { lstat, mkdir, open, realpath, rm } from "node:fs/promises";
+import { open, realpath, rm } from "node:fs/promises";
 import path from "node:path";
+import { isMissing, openTrustedFile, readTrustedFileSync, trustedDirectory, verifyPrivateFile } from "../ipc/permissions.js";
 import { runsDir, workflowDataDir } from "../paths.js";
 import { acquireRunLock } from "../run-lock.js";
-import { FileRunStore, type RunRecord } from "../run-store.js";
+import type { RunRecord } from "../run-store.js";
 import { applyGitPatch, gitCheckoutLockDir, inspectGitCheckout, MAX_GIT_PATCH_BYTES } from "./git-stage.js";
 
 export interface PatchInfo {
@@ -18,7 +18,8 @@ export interface PatchInfo {
 }
 
 function validRunId(runId: string | undefined): runId is string {
-  return !!runId && runId.length <= 180 && /^[A-Za-z0-9_]/.test(runId) && !/[^A-Za-z0-9_.-]/.test(runId);
+  return !!runId && runId.length <= 180 && /^[A-Za-z0-9_]/.test(runId) && !/[^A-Za-z0-9_.-]/.test(runId) &&
+    (process.platform !== "win32" || !/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(runId));
 }
 
 function validPatchSize(size: unknown): size is number {
@@ -29,15 +30,19 @@ function digest(patch: Buffer): string {
   return createHash("sha256").update(patch).digest("hex");
 }
 
-async function patchPath(dataDir: string, runId: string, create: boolean): Promise<string> {
-  if (create) await mkdir(dataDir, { recursive: true, mode: 0o700 });
-  const dir = path.join(await realpath(dataDir), "patches");
-  if (create) await mkdir(dir, { recursive: true, mode: 0o700 });
-  const stat = await lstat(dir);
-  if (!stat.isDirectory() || (stat.mode & 0o077) !== 0 || (process.getuid && stat.uid !== process.getuid())) {
-    throw new Error(`Expected a private, non-symlink patch directory at ${dir}`);
-  }
+function patchPath(dataDir: string, runId: string, create: boolean): string {
+  const root = trustedDirectory(dataDir, "owner-write", create).path;
+  const dir = trustedDirectory(path.join(root, "patches"), "private", create).path;
   return path.join(dir, `${runId}.patch`);
+}
+
+function runRecord(dataDir: string, runId: string): RunRecord | undefined {
+  try {
+    const dir = trustedDirectory(runsDir(dataDir), "owner-write").path;
+    return JSON.parse(readTrustedFileSync(path.join(dir, runId + ".json"), "owner-write", 32 * 1024 * 1024).toString("utf8"));
+  } catch (error) {
+    if (!isMissing(error)) throw error;
+  }
 }
 
 export async function savePatch(
@@ -52,11 +57,12 @@ export async function savePatch(
   if (!validRunId(runId)) throw new Error("Invalid implementation run ID");
   if (!validPatchSize(patch.length)) throw new Error("Patch is empty or exceeds the Git patch size limit");
   const canonicalRoot = await realpath(root);
-  const file = await patchPath(dataDir, runId, true);
+  const file = patchPath(dataDir, runId, true);
   const input = Buffer.from(patch);
   const handle = await open(file, "wx", 0o600);
   try {
     try {
+      await verifyPrivateFile(file, handle);
       await handle.writeFile(input);
     } finally {
       await handle.close();
@@ -88,16 +94,12 @@ function approvedPatch(record: RunRecord | undefined, runId: string): PatchInfo 
 }
 
 async function readPatch(file: string, info: PatchInfo): Promise<Buffer> {
-  const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ELOOP") throw new Error("The saved patch file is a symlink", { cause: error });
-    if (error.code === "ENOENT") throw new Error("The saved patch file is missing", { cause: error });
+  const handle = await openTrustedFile(file, "private").catch((error: unknown) => {
+    if (isMissing(error)) throw new Error("The saved patch file is missing", { cause: error });
     throw error;
   });
   try {
     const stat = await handle.stat();
-    if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0 || (process.getuid && stat.uid !== process.getuid())) {
-      throw new Error("Expected a private regular patch file");
-    }
     if (stat.size !== info.bytes) throw new Error("Saved patch size does not match the run record");
     const input = Buffer.alloc(info.bytes + 1);
     let offset = 0;
@@ -124,13 +126,13 @@ export async function applyCommand(runId: string | undefined, flags: { cwd?: str
   if (!validRunId(runId)) return reportError("`apply` requires a valid run ID", 2);
   try {
     const dataDir = workflowDataDir();
-    const info = approvedPatch(await new FileRunStore(runsDir(dataDir)).get(runId), runId);
+    const info = approvedPatch(runRecord(dataDir, runId), runId);
     const cwd = flags.cwd ?? process.cwd();
     const { root } = await inspectGitCheckout(cwd);
     if (root !== info.root) throw new Error("Current Git root differs from the run's Git root");
     const lock = await acquireRunLock(await gitCheckoutLockDir(root), "codex-workflow-apply");
     try {
-      const file = await patchPath(dataDir, runId, false);
+      const file = patchPath(dataDir, runId, false);
       const patch = await readPatch(file, info);
       await applyGitPatch(cwd, info, patch);
     } finally {

@@ -5,12 +5,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Implementation } from "../src/cli/implementation.js";
-import { runWorkflow, type WorkflowAgentCall } from "../src/index.js";
+import { buildRunnerResolver, loadProviderConfig, runWorkflow, type WorkflowAgentCall } from "../src/index.js";
 
 const exec = promisify(execFile);
 const script = await readFile(new URL("../workflows/implement.js", import.meta.url), "utf8");
+const { config } = await loadProviderConfig(fileURLToPath(new URL("../workflows/implement.config.mjs", import.meta.url)));
 
 async function git(dir: string, ...args: string[]): Promise<string> {
   return (await exec("git", ["-C", dir, ...args])).stdout.trim();
@@ -36,19 +38,25 @@ async function fixture(t: TestContext, handler: Handler, { check, maxAgents = 6,
   await git(root, "-c", "user.email=test@example.com", "-c", "user.name=Test", "-c", "commit.gpgsign=false", "commit", "-qm", "base");
   const calls: { dir: string; call: WorkflowAgentCall }[] = [];
   const id = "scripted-implementation";
-  const implementation = await Implementation.open(root, dataDir, id, check, (dir) => () => ({
-    async run(call, signal, onMeta) {
-      calls.push({ dir, call });
-      assert.ok(signal);
-      onMeta?.({ backend: "scripted-test", sessionId: "test" });
-      return handler(dir, call);
-    },
-  }));
+  const runnerAt = (dir: string) => buildRunnerResolver(config, {
+    forProvider: () => ({
+      async run(call, signal, onMeta) {
+        calls.push({ dir, call });
+        assert.ok(signal);
+        onMeta?.({ backend: "scripted-test", sessionId: "test" });
+        return handler(dir, call);
+      },
+    }),
+  });
+  const implementation = await Implementation.open(root, dataDir, id, check, runnerAt);
+  const { resolveOptions } = runnerAt(root);
+  assert.ok(resolveOptions);
+  const resolve = Object.assign(implementation.resolve, { resolveOptions });
   async function run(signal?: AbortSignal) {
     try {
       const run = await runWorkflow(script, {
         args: { task: "Edit these test fixtures", maxAgents, design },
-        runner: implementation.resolve,
+        runner: resolve,
         runId: id,
         maxAgents,
         concurrency: 3,
@@ -109,7 +117,7 @@ test("merges detached parallel writers, checks the merged checkout, and saves th
   assert.match(await readFile(result.patch.path, "utf8"), /\+new a[\s\S]*\+new b/);
   assert.equal(new Set(calls.map(({dir}) => dir)).size, 4);
   assert.ok(calls.every(({dir}) => dir !== root));
-  assert.deepEqual(calls.map(({call}) => call.options.model), ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.3-astra"]);
+  assert.deepEqual(calls.map(({call}) => call.options.model), ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.2-sol"]);
   assert.equal(await git(root, "status", "--porcelain"), "");
   assert.equal((await git(root, "worktree", "list", "--porcelain")).split("\n").filter((line) => line.startsWith("worktree ")).length, 1);
 });
@@ -151,7 +159,18 @@ test("repairs one reviewer rejection in a fresh scoped checkout and verifies aga
   const result = await run() as { patch: { path: string } };
   assert.match(await readFile(result.patch.path, "utf8"), /\+final/);
   assert.equal(new Set(calls.map(({dir}) => dir)).size, 5);
-  assert.ok(calls.every(({call}) => call.options.model === "gpt-6.3-astra"));
+  for (const { call } of calls) {
+    const { phase, options } = call;
+    assert.equal(options.model, phase === "Plan" ? "gpt-6.3-astra" : "gpt-6.2-sol", phase);
+    assert.equal(options.effort, "medium", phase);
+    const provider = config.providers[options.provider!]!;
+    const writes = phase === "Implement" || phase === "Repair";
+    assert.equal(provider.sandbox, writes ? "workspace-write" : "read-only", phase);
+    assert.equal(provider.approval, "never", phase);
+    assert.equal(provider.networkAccess, false, phase);
+    assert.equal(provider.webSearch, false, phase);
+    assert.equal(provider.mcp, false, phase);
+  }
 });
 
 test("fails on a nonzero check or a rejection with no repair budget", async (t) => {

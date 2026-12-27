@@ -1,9 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
-import { lstat, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { WorkflowAbortError, WorkflowInputError } from "./errors.js";
+import { isMissing, readTrustedFileSync, trustedDirectory } from "./ipc/permissions.js";
 
 const events = ["WorkflowStart", "WorkflowStop", "WorkflowError", "AgentStart", "AgentStop", "AgentError", "UsageLimit"] as const;
 type Event = typeof events[number];
@@ -14,22 +14,14 @@ type Details = Record<string, unknown>;
 // Pass its snapshot through the controller without persisting commands or using global run IDs.
 export const cliHooks = new AsyncLocalStorage<WorkflowHooks | null>();
 
-async function readCommands(home: string): Promise<Commands | undefined> {
-  const dir = path.join(home, ".codex-workflow");
-  const file = path.join(dir, "hooks.json");
+function readCommands(home: string): Commands | undefined {
   let raw: string;
   try {
-    const info = await lstat(file);
-    const parent = await lstat(dir);
-    const uid = process.getuid?.();
-    if (!info.isFile() || !parent.isDirectory() || info.size > 65536 ||
-        (uid !== undefined && [info, parent].some(s => s.uid !== uid || (s.mode & 0o022) !== 0))) {
-      throw new WorkflowInputError("Untrusted ~/.codex-workflow/hooks.json or parent directory");
-    }
-    raw = await readFile(file, "utf8");
+    const dir = trustedDirectory(path.join(home, ".codex-workflow"), "owner-write").path;
+    raw = readTrustedFileSync(path.join(dir, "hooks.json"), "owner-write", 65536).toString("utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw error;
+    if (isMissing(error)) return;
+    throw new WorkflowInputError("Untrusted ~/.codex-workflow/hooks.json or parent directory");
   }
   try {
     const value = JSON.parse(raw);
@@ -46,7 +38,10 @@ async function readCommands(home: string): Promise<Commands | undefined> {
 function invoke([file, ...args]: [string, ...string[]], home: string, payload: Details, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     const child = spawn(file, args, {
-      cwd: home, env: { HOME: home, PATH: process.platform === "win32" ? process.env.SystemRoot : "/usr/bin:/bin" },
+      cwd: home,
+      env: process.platform === "win32"
+        ? { HOME: home, USERPROFILE: home, SystemRoot: process.env.SystemRoot, PATH: process.env.SystemRoot }
+        : { HOME: home, PATH: "/usr/bin:/bin" },
       stdio: ["pipe", "ignore", "ignore"], timeout: 5000, killSignal: "SIGKILL", signal,
     });
     child.stdin.on("error", () => {}); // A hook can decide without reading stdin.
@@ -66,7 +61,7 @@ export class WorkflowHooks {
     // CODEX_WORKFLOW_HOME can point into an untrusted checkout.
     const home = os.homedir();
     if (!path.isAbsolute(home)) throw new WorkflowInputError("Hook discovery requires an absolute home directory");
-    const commands = await readCommands(home);
+    const commands = readCommands(home);
     if (!commands) return;
     const hooks = new WorkflowHooks(commands, home, runId, cwd);
     await hooks.emit("WorkflowStart", details, signal);

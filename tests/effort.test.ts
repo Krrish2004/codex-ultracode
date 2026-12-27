@@ -95,14 +95,16 @@ test("Tab alone preserves inherited effort, including after a narrow redraw", as
   assert.equal(await new ProjectMode(cwd, cwd).read(), true);
 });
 
-test("selecting high explicitly sets a default even if the initial pointer was high", async t => {
+test("unset effort starts at medium and selecting it explicitly persists medium", async t => {
   const cwd = await fixture(t);
   const panel = await EffortPanel.open(cwd, "effort");
   const lines = panel.render(80, 10, false);
   const y = lines.findIndex(row => row.includes("medium"));
-  panel.mouse({ kind: "click", x: lines[y]!.indexOf("high") + 1, y: y + 1 });
+  const medium = lines[y]!.indexOf("medium");
+  assert.equal(lines[y - 1]!.indexOf("▲"), medium + 3);
+  panel.mouse({ kind: "click", x: medium + 1, y: y + 1 });
   await panel.save(false);
-  assert.equal((await readAgentSettings(cwd)).all?.effort, "high");
+  assert.equal((await readAgentSettings(cwd)).all?.effort, "medium");
 });
 
 test("saving from a session keeps newer agent overrides from the project", async t => {

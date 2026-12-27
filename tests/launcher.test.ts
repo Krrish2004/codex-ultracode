@@ -38,7 +38,7 @@ test("the launcher preserves developer instructions from the active config and C
     if (installed) return argv;
     const idx = argv.indexOf('model="gpt-6.2-sol"') - 1;
     assert.ok(idx >= 0);
-    assert.deepEqual(argv.splice(idx, 4), ["-c", 'model="gpt-6.2-sol"', "-c", 'model_reasoning_effort="high"']);
+    assert.deepEqual(argv.splice(idx, 4), ["-c", 'model="gpt-6.2-sol"', "-c", 'model_reasoning_effort="medium"']);
     return argv;
   };
   try {

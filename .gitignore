@@ -13,3 +13,7 @@ claude-workflow-research.md
 .env
 .env.*
 *.local
+
+/native/bin/
+/release/
+/release-index.json

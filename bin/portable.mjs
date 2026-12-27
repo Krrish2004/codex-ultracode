@@ -1,3 +1,5 @@
+import { privateNode } from "./runtime/node.mjs";
+import { profiles } from "./shells.mjs";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -9,6 +11,7 @@ import { delimiter, dirname, join, resolve } from "node:path";
 
 const windows = process.platform === "win32";
 const suffix = windows ? ".cmd" : "";
+const node = windows ? "node.exe" : "node";
 const bun = windows ? "bun.exe" : "bun";
 const local = join(homedir(), ".local");
 const bin = join(local, "bin");
@@ -47,21 +50,21 @@ function npm(cwd, ...args) {
   else run(cwd, "npm", args);
 }
 
-function build(root, next, stage) {
+export function build(root, next, stage) {
   const target = bunTarget(process.platform, process.arch,
     process.platform === "linux" && !process.report.getReport().header.glibcVersionRuntime);
-  console.log("Building the CLI and viewer locally for", process.platform, process.arch);
-  for (const name of ["bin", "src", "web-src", "workflows", "skills", "docs", "examples",
+  console.log("Staging the CLI and viewer for", process.platform, process.arch);
+  for (const name of ["bin", "dist", "web", "workflows", "skills", "docs", "examples",
     "package.json", "tsconfig.json", "tsconfig.web.json", "vite.config.ts", "README.md", "LICENSE"]) {
     cpSync(join(root, name), join(next, name), { recursive: true });
   }
   const lock = join(root, "package-lock.json");
   copyFileSync(existsSync(lock) ? lock : join(root, "dist/install-lock.json"), join(next, "package-lock.json"));
   const ci = ["ci", "--include=dev", "--include=optional", "--ignore-scripts", "--no-audit", "--no-fund"];
-  npm(next, ...ci);
-  npm(next, "run", "build");
+  npm(next, "ci", "--omit=dev", "--include=optional", "--ignore-scripts", "--no-audit", "--no-fund");
   const runtime = join(next, "runtime");
   mkdirSync(runtime);
+  privateNode(stage,runtime);
   copyFileSync(join(next, "bin/runtime/package.json"), join(runtime, "package.json"));
   copyFileSync(join(next, "bin/runtime/npm-lock.json"), join(runtime, "package-lock.json"));
   npm(runtime, ...ci);
@@ -70,10 +73,14 @@ function build(root, next, stage) {
   renameSync(binary, join(runtime, bun));
   remove(join(runtime, "node_modules"));
   if (!windows) chmodSync(join(runtime, bun), 0o755);
+  checkPayload(next, stage);
+}
+
+function checkPayload(next,stage) {
   const check = join(stage, "check");
   mkdirSync(check);
-  run(next, process.execPath, ["node_modules/@openai/codex/bin/codex.js", "--version"], false, { CODEX_HOME: check });
-  const demo = JSON.parse(run(next, process.execPath, ["bin/portable-cli.mjs", "demo", "--json"],
+  run(next, join(next,"runtime",node), ["node_modules/@openai/codex/bin/codex.js", "--version"], false, { CODEX_HOME: check });
+  const demo = JSON.parse(run(next, join(next,"runtime",node), ["bin/portable-cli.mjs", "demo", "--json"],
     true, { CODEX_WORKFLOW_HOME: check, CODEX_HOME: check }));
   if (demo.status !== "completed" || demo.stats.agentCount !== 5 || demo.stats.failures.length) {
     throw new Error("Offline workflow check failed");
@@ -88,16 +95,36 @@ function fingerprint(path) {
 }
 
 function launcher(script) {
-  if (windows) return `@echo off\r\nnode "%~dp0..\\share\\codex-dynamic-workflows\\${script.replaceAll("/", "\\")}" %*\r\n`;
+  const executable = join(app,"runtime",node);
+  if (windows) return '@echo off\r\n"' + executable.replaceAll("%","%%") + '" "' + join(app,script).replaceAll("%","%%") + '" %*\r\n';
   const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
-  return `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(join(app, script))} "$@"\n`;
+  return '#!/bin/sh\nexec ' + quote(executable) + " " + quote(join(app, script)) + ' "$@"\n';
+}
+
+const scripts = {
+  "codex-workflow":"bin/portable-cli.mjs", "codex":"bin/session.mjs",
+  "codex-ultra":"bin/session.mjs","codex-stock":"node_modules/@openai/codex/bin/codex.js",
+  "codex-ultracode":"bin/codex-ultracode.mjs",
+};
+function commands(next) {
+  const dir = join(next,"commands");
+  remove(dir);
+  mkdirSync(dir);
+  for (const [key,script] of Object.entries(scripts))
+    writeFileSync(join(dir,key+suffix), launcher(script), {mode:0o755});
+  if (windows && existsSync(join(next,"runtime","codex-workflow.exe"))) copyFileSync(join(next,"runtime","codex-workflow.exe"), join(dir,"codex-workflow.exe"));
+  for (const shell of windows ? ["powershell"] : ["bash","fish","zsh"]) {
+    const text = run(next,join(next,"runtime",node),[scripts["codex-stock"],"completion",shell],true,
+      {CODEX_HOME:join(dirname(next),"check")});
+    writeFileSync(join(dir,"codex."+(windows ? "ps1" : shell)),text);
+  }
 }
 
 function configure(action) {
   run(app, join(app, "runtime", bun), ["--no-env-file", "bin/configure.mjs", action]);
 }
 
-export function portable(root, action) {
+export function portable(root, action, payload) {
   const uninstall = action === "uninstall";
   const statePath = join(app, marker);
   const parent = dirname(app);
@@ -111,13 +138,19 @@ export function portable(root, action) {
     const previous = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : null;
     if (previous && previous.config !== config) throw new Error("Use the original CODEX_HOME");
     if (!previous && uninstall) return console.log("No portable installation found.");
-    const scripts = { "codex-workflow": "bin/portable-cli.mjs" };
-    const hasCodex = (env.PATH || "").split(delimiter).some(dir =>
-      !/node_modules[\\/]\.bin[\\/]?$/.test(dir) && ["codex", "codex.exe", "codex.cmd"].some(name => existsSync(join(dir, name))));
-    if (previous?.codex ?? !hasCodex) scripts.codex = "node_modules/@openai/codex/bin/codex.js";
+    const rollback = action === "rollback";
+    const prior = join(parent,".ultracode-previous");
+    if (rollback && (!previous || !existsSync(join(prior,marker)))) throw Error("No installed rollback version");
+    const owned = previous?.links ?? (previous
+      ? ["codex-workflow", ...(previous.codex ? ["codex"] : [])]
+      : Object.keys(scripts).filter(key=>!exists(join(bin,key+suffix))));
+    if (!Array.isArray(owned) || owned.some(key=>!Object.hasOwn(scripts,key))) throw Error("Invalid managed command list");
+    if (!owned.includes("codex-workflow")) env.CODEX_ULTRA_MANAGED_MCP="1";
+    if (!uninstall && exists(prior) && !existsSync(join(prior,marker))) throw Error("Unmanaged backup at "+prior);
+    if (rollback && !existsSync(join(prior,"runtime",node))) throw Error("Previous installation requires a legacy installer");
     const targets = [
       ...skills.map(name => join(config, "skills", name)),
-      ...Object.keys(scripts).map(name => join(bin, name + suffix)),
+      ...owned.map(name => join(bin, name + suffix)),
     ];
     for (const path of targets) {
       if (exists(path) && JSON.stringify(previous?.files[path]) !== JSON.stringify(fingerprint(path))) {
@@ -130,8 +163,15 @@ export function portable(root, action) {
     const backups = [];
     const created = [];
     let cleanup = true;
+    const changes = [];
     try {
-      if (!uninstall) build(root, next, stage);
+      if (!uninstall) {
+        if (rollback || payload) {
+          cpSync(rollback ? prior : payload,next,{recursive:true,verbatimSymlinks:true});
+          checkPayload(next,stage);
+        } else build(root,next,stage);
+        commands(next);
+      }
       // Keep backups on the same volume as each original, including custom CODEX_HOME.
       for (const path of [...targets, ...(uninstall ? [] : [app])]) {
         if (!exists(path)) continue;
@@ -140,6 +180,7 @@ export function portable(root, action) {
         backups.push([path, backup]);
       }
       if (uninstall) {
+        if (previous.profiles) profiles(true, previous.profiles, changes);
         configure("uninstall");
       } else {
         renameSync(next, app);
@@ -151,17 +192,20 @@ export function portable(root, action) {
           created.push(dest);
           cpSync(join(app, "skills", name), dest, { recursive: true });
         }
-        for (const [name, script] of Object.entries(scripts)) {
+        for (const name of owned) {
+          const script = scripts[name];
           const dest = join(bin, name + suffix);
           writeFileSync(dest, launcher(script), { mode: 0o755, flag: "wx" });
           created.push(dest);
         }
         const files = Object.fromEntries(targets.map(path => [path, fingerprint(path)]));
-        writeFileSync(statePath, JSON.stringify({ config, codex: !!scripts.codex, files }));
+        const profileState = profiles(false,previous?.profiles,changes);
+        writeFileSync(statePath, JSON.stringify({config,links:owned,files,profiles:profileState}));
         configure("install");
       }
     } catch (error) {
       cleanup = false;
+      for (const undo of changes.reverse()) { try { undo(); } catch (e) { console.error(e.message); } }
       for (const path of created.reverse()) remove(path);
       for (const [path, backup] of backups.reverse()) renameSync(backup, path);
       cleanup = true;
@@ -169,13 +213,20 @@ export function portable(root, action) {
     } finally {
       if (cleanup) remove(stage);
     }
-    for (const [, backup] of backups) remove(backup);
+    for (const [dest,backup] of backups) {
+      if (dest === app) {
+        if (exists(prior) && existsSync(join(prior,marker))) remove(prior);
+        renameSync(backup,prior);
+      } else remove(backup);
+    }
     if (uninstall) {
       remove(app);
+      if (existsSync(join(prior,marker))) remove(prior);
       console.log("Removed Codex Ultracode.");
     } else {
-      console.log(`Installed. Start a new Codex chat and use $ultracode. Commands are in ${bin}.`);
-      if (!(env.PATH || "").split(delimiter).includes(bin)) console.log(`Add ${bin} to PATH for terminal commands.`);
+      const integrated = existsSync(join(app,"native","bin",windows?"codex.exe":"codex"));
+      if (!integrated) console.warn("Development package only. Native panel and slash completion are unavailable.");
+      console.log("Installed. Open a fresh terminal and run codex." + (integrated?" Type /workflows and press d for the demo.":""));
     }
   } finally {
     remove(lock);

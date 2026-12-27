@@ -8,15 +8,15 @@ if (process.env.CODEX_WORKFLOW_FAKE_AGENT !== '1') {
   throw new Error('The demo runs offline only. Use codex-workflow demo.')
 }
 
-function simulate(label, prompt, demoResult) {
-  return agent(prompt, { label, agentType: 'book-exchange-demo', demoResult })
+function simulate(label, prompt, demoResult, model = "gpt-6.2-sol") {
+  return agent(prompt, { label, model, agentType: 'book-exchange-demo', demoResult })
 }
 
 phase('Plan')
 log('Offline demo. All agents and records are simulated.')
 const plan = await simulate('Scope the launch',
   'What should we check before opening a neighborhood book exchange?',
-  'Follow one book from search to reservation to pickup. Check how the exchange handles two requests for the last copy.')
+  'Follow one book from search to reservation to pickup. Check how the exchange handles two requests for the last copy.', 'gpt-6.3-astra')
 if (!plan) throw new Error('The simulated planning step failed.')
 
 phase('Review')

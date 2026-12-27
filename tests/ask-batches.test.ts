@@ -3,9 +3,11 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { runWorkflow, ScriptedAgentRunner, type ScriptedAgentHandler } from "../src/index.js";
+import { fileURLToPath } from "node:url";
+import { buildRunnerResolver, loadProviderConfig, runWorkflow, ScriptedAgentRunner, type ScriptedAgentHandler } from "../src/index.js";
 
 const script = await readFile(new URL("../workflows/ask.js", import.meta.url), "utf8");
+const { config } = await loadProviderConfig(fileURLToPath(new URL("../workflows/readonly.config.mjs", import.meta.url)));
 const plan = (count: number) => JSON.stringify({ phases: [{ name: "Trace", tasks: Array.from(
   { length: count }, (_, i) => ({ id: "q" + i, question: "Trace path " + i, kind: "investigate", dependsOn: [] }),
 ) }] });
@@ -15,7 +17,8 @@ async function ask(maxAgents: number, handler: ScriptedAgentHandler, reportDir?:
   const runner = new ScriptedAgentRunner(handler);
   const run = await runWorkflow<string>(script, {
     args: { task: "Examine the paths", ultra: true, maxAgents, size: "large" },
-    runner, maxAgents, concurrency: 4, agentMaxAttempts: 1, ...(reportDir ? { reportDir } : {}),
+    runner: buildRunnerResolver(config, { forProvider: () => runner }),
+    maxAgents, concurrency: 4, agentMaxAttempts: 1, ...(reportDir ? { reportDir } : {}),
   });
   return { ...run, calls: runner.calls };
 }
@@ -48,7 +51,8 @@ test("large plans check disjoint batches in parallel and recheck targeted repair
   }
   assert.equal(run.calls.filter((c) => c.phase === "Repair").length, 2);
   const recheck = run.calls.find((c) => c.phase === "Recheck")!;
-  assert.equal(recheck.options.provider, "verify");
+  assert.equal(recheck.options.model, "gpt-6.2-sol");
+  assert.equal(recheck.options.effort, "medium");
   for (const id of ["q0", "q5"]) assert.ok(recheck.prompt.includes("Recovered " + id));
   assert.match(run.calls.at(-1)!.prompt, /Repairs independently confirmed/);
   assert.equal(run.result, "Combined answer");

@@ -10,17 +10,17 @@
 
 ## Install
 
-With **Node.js 22.13+ and npm** on Windows, macOS or Linux (x64 or ARM64), run
+The **0.2.0-rc.1 prerelease** is for Apple Silicon Macs. With Node.js 22.13+ and npm, run
 
 ```sh
-npx -y codex-ultracode@latest setup
+npx -y codex-ultracode@0.2.0-rc.1 setup
 ```
 
-Setup builds the CLI and web viewer on your machine, installs the matching Bun runtime, checks a five-agent offline demo, and registers both skills and the MCP server. Open a new Codex chat and use `$ultracode` followed by your task. If you need to sign in, run `codex login`. Terminal commands live in `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows).
+For offline setup, verify and extract the [Apple Silicon archive](https://github.com/Krrish2004/codex-ultracode/releases/tag/v0.2.0-rc.1) and run `./setup`. Open a fresh terminal and run `codex`. Type `/work`, press Tab and Enter, then press **d** for an offline demo. Use `/effort` to change reasoning effort.
 
-Repeat the command to update. Remove the integration with `npx -y codex-ultracode@latest uninstall`. [Installation details and platform limits](docs/installation.md)
+The stable command `npx -y codex-ultracode@latest setup` continues to use the earlier portable installer on macOS, Linux and Windows. The integrated prerelease stops if it finds an unmanaged installation.
 
-**Optional native terminal integration** on x86-64 Ubuntu or Debian uses `npx -y codex-ultracode@latest setup --native` on a fresh install. The integrated panels, slash commands and keyboard shortcuts shown below require this launcher. Existing native installs keep their launcher when updated.
+Managed sessions request 400,000 tokens before compaction, subject to model limits and explicit overrides. Default planning and decision roles use GPT-6.3 Astra medium. Other work uses GPT-6.2 Sol medium. [Installation, verification and platform limits](docs/installation.md)
 
 ## Watch the demo
 
@@ -53,8 +53,8 @@ In the native terminal, a finished background workflow can wake its own chat whi
 | `ultracode` in a prompt | Request parallel work for this turn. Use backticks for a literal mention. **Alt+W** or **Backspace** after the keyword skips it for one prompt. |
 | `/effort` | Adjust the main model’s reasoning level on the native client. **Tab** toggles Ultracode independently. **s** applies to this session. **Enter** saves the selection. |
 | **↓** then **Enter** | With an empty prompt, select the workflow below it and open that run. **↑** or **Esc** returns to the prompt. Requires the native client. |
-| `/workflows` | Open this chat’s panel under the conversation. Click a phase or agent, or use the arrows and **Enter**. **Esc** goes back. |
-| `/config` | Set the keyword trigger and workflow size. Use `/Config` for native Codex preferences. |
+| `/workflows` | Open this chat’s dashboard in the same terminal. Click a phase or agent, or use the arrows and **Enter**. **Esc** goes back. |
+| **d** in the dashboard | Start the five-agent offline demo. |
 | **m** in the panel | Set model and effort for all workflow agents, a phase, a label or one call. |
 | **p** · **f** · **s** | Pause or continue dispatch, filter agents, or save a completed workflow. |
 
@@ -81,6 +81,7 @@ After signing in, run `codex-workflow self-test --live` to verify two concurrent
 ## Documentation
 
 - [Installation, updates and removal](docs/installation.md)
+- [Proposed one-command setup and autocomplete plan](docs/one-command-install.md)
 - [Ultracode guide](docs/ultracode.md) · [Native chat integration](docs/native-frontend.md)
 - [Workflow authoring and examples](docs/authoring.md) · [CLI and library reference](docs/reference.md)
 - [Provider configuration](docs/reference.md#provider-config) for Codex, Gemini CLI and pi

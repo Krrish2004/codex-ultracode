@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -42,7 +42,7 @@ async function fixture(t: TestContext, ignored = false) {
   let newPath;
   try {
     const checkout = await stage.checkout();
-    newPath = ignored ? "ignored" : "bïnary\tfile";
+    newPath = ignored ? "ignored" : process.platform === "win32" ? "bïnary file" : "bïnary\tfile";
     await writeFile(path.join(checkout, "main"), "updated\n");
     await writeFile(path.join(checkout, newPath), Buffer.from([0, 10, 254, 0]));
     if (ignored) await git(checkout, "add", "-f", "ignored");
@@ -84,8 +84,10 @@ test("apply uses the approved patch and leaves the Git index byte-for-byte uncha
   const contents = await readFile(patchInfo.path);
   assert.equal(patchInfo.bytes, contents.length);
   assert.equal(patchInfo.sha256, createHash("sha256").update(contents).digest("hex"));
-  assert.equal((await lstat(patchInfo.path)).mode & 0o777, 0o600);
-  assert.equal((await lstat(path.dirname(patchInfo.path))).mode & 0o777, 0o700);
+  if (process.platform !== "win32") {
+    assert.equal((await lstat(patchInfo.path)).mode & 0o777, 0o600);
+    assert.equal((await lstat(path.dirname(patchInfo.path))).mode & 0o777, 0o700);
+  }
   assert.deepEqual(patchInfo.files, [newPath, "main"]);
   const result = await apply(t, root);
   assert.equal(result.code, 0);
@@ -152,11 +154,28 @@ test("apply refuses a modified patch or patch location replaced by a symlink", a
   const replacement = path.join(dataDir, "original.patch");
   await rename(patchInfo.path, replacement);
   await writeFile(replacement, saved);
-  await symlink(replacement, patchInfo.path);
-  assert.match((await apply(t, root)).output.error!, /symlink|symbolic|loop/i);
+  if (process.platform !== "win32") {
+    await symlink(replacement, patchInfo.path);
+    assert.match((await apply(t, root)).output.error!, /symlink|symbolic|loop/i);
+  }
   const patches = path.dirname(patchInfo.path);
   await rename(patches, path.join(dataDir, "relocated"));
-  await symlink(path.join(dataDir, "relocated"), patches);
+  await symlink(path.join(dataDir, "relocated"), patches, process.platform === "win32" ? "junction" : "dir");
   assert.match((await apply(t, root)).output.error!, /private|symlink/i);
+  assert.equal(await readFile(path.join(root, "main"), "utf8"), "base\n");
+});
+
+test("saving is exclusive and apply rejects a private patch with another hard link", async (t) => {
+  const { root, dataDir, patchInfo } = await fixture(t);
+  const contents = await readFile(patchInfo.path);
+  await assert.rejects(
+    savePatch(dataDir, runId, root, patchInfo.base, contents, patchInfo.files, true),
+    { code: "EEXIST" },
+  );
+  assert.deepEqual(await readFile(patchInfo.path), contents);
+  await link(patchInfo.path, path.join(path.dirname(patchInfo.path), "other.patch"));
+  const result = await apply(t, root);
+  assert.equal(result.code, 1);
+  assert.match(result.output.error!, /private|trusted/i);
   assert.equal(await readFile(path.join(root, "main"), "utf8"), "base\n");
 });

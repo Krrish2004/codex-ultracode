@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -202,4 +202,18 @@ test("provider limits during priming never fall back to a fresh agent", async t 
   assert.equal(starts, 0);
   assert.equal(output.failures[0]?.attempts, 1);
   assert.equal((await read()).find(e => e.event === "UsageLimit").kind, "providerQuota");
+});
+
+test("hook discovery rejects hard-linked policies and linked home subdirectories", async (t) => {
+  const { file } = await setup(t);
+  const dir = path.dirname(file);
+  const alias = path.join(dir, "alias.json");
+  await link(file, alias);
+  const run = () => runWorkflow(meta + "return 42", { runner: { async run() {} } });
+  await assert.rejects(run(), /Untrusted .*hooks.json/);
+  await rm(alias);
+  const relocated = dir + "-relocated";
+  await rename(dir, relocated);
+  await symlink(relocated, dir, process.platform === "win32" ? "junction" : "dir");
+  await assert.rejects(run(), /Untrusted .*hooks.json/);
 });

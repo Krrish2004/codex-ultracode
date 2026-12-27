@@ -1,0 +1,68 @@
+name: Native release candidates
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15-intel, target: darwin-x64 }
+          - { runner: macos-15, target: darwin-arm64 }
+          - { runner: ubuntu-24.04, target: linux-x64-gnu }
+          - { runner: ubuntu-24.04-arm, target: linux-arm64-gnu }
+          - { runner: windows-2025, target: win32-x64 }
+          - { runner: windows-11-arm, target: win32-arm64 }
+          - { runner: ultracode-musl-x64, target: linux-x64-musl }
+          - { runner: ultracode-musl-arm64, target: linux-arm64-musl }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        if: ${{ !endsWith(matrix.target, '-musl') }}
+        with:
+          node-version: '24.24.0'
+      - uses: actions/setup-python@v5
+        if: ${{ !endsWith(matrix.target, '-musl') }}
+        with:
+          python-version: '3.12'
+      - name: Linux build dependencies
+        if: endsWith(matrix.target, '-gnu')
+        run: sudo apt-get update && sudo apt-get install -y libcap-dev libasound2-dev libssl-dev pkg-config
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: python native/build-native.py
+      - run: npm run bundle
+      - name: Install and verify the offline bundle
+        shell: bash
+        run: |
+          set -eu
+          dest="$RUNNER_TEMP/uc"
+          mkdir -p "$dest"
+          tar -xzf "release/ultracode-${{ matrix.target }}.tgz" -C "$dest"
+          if [ "$RUNNER_OS" = Windows ]; then
+            export USERPROFILE="$(cygpath -w "$RUNNER_TEMP/uc-home")"
+            export HOME="$USERPROFILE"
+            export CODEX_ULTRA_TEST_HOME="$USERPROFILE"
+          else
+            export HOME="$RUNNER_TEMP/uc-home"
+          fi
+          mkdir -p "$RUNNER_TEMP/uc-home"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cmd.exe //c "$(cygpath -w "$dest/setup.cmd")"
+          else
+            "$dest/setup"
+          fi
+          "$dest/runtime/node" "$dest/bin/codex-ultracode.mjs" doctor --json
+          if [ "$RUNNER_OS" != Windows ]; then
+            app="$HOME/.local/share/codex-dynamic-workflows"
+            python native/terminal-smoke.py "$app/commands/codex" "$app/commands/codex-workflow" --node "$app/runtime/node" --managed
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ultracode-${{ matrix.target }}
+          path: release/ultracode-${{ matrix.target }}.tgz
+          if-no-files-found: error

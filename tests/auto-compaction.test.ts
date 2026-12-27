@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { parseAgentSettings } from "../src/agent-settings.js";
+import { parseAgentSettings, withProjectCompaction } from "../src/agent-settings.js";
 import { CodexSdkAgentRunner, InMemoryWorkflowJournal, runWorkflow, ScriptedAgentRunner } from "../src/index.js";
 import type { WorkflowAgentCall } from "../src/types.js";
 
@@ -77,4 +77,13 @@ for (const event of [
   assert.ok(argv[2]?.includes("read-only"));
   assert.ok(argv[4]?.includes("fork"));
   assert.ok(argv[6]?.includes("show_raw_agent_reasoning=true"));
+});
+
+test("model-only routing overrides preserve a project compaction threshold", () => {
+  const project = {autoCompactTokens: 310000, all:{effort:"high"}} as const;
+  const replacement = {all:{effort:"medium"}} as const;
+  assert.deepEqual(withProjectCompaction(project,replacement), {...replacement,autoCompactTokens:310000});
+  assert.deepEqual(withProjectCompaction(project,{autoCompactTokens:400000}), {autoCompactTokens:400000});
+  assert.deepEqual(withProjectCompaction({},replacement),replacement);
+  assert.deepEqual(replacement,{all:{effort:"medium"}});
 });

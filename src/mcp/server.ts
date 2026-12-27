@@ -1,5 +1,5 @@
 import { mailbox } from "../cli/wake.js";
-import { parseAgentSettings, readAgentSettings, writeAgentSettings } from "../agent-settings.js";
+import { parseAgentSettings, readAgentSettings, withProjectCompaction, writeAgentSettings } from "../agent-settings.js";
 import { footerTool, footerUri, statusline } from "./statusline.js";
 import { createHash } from "node:crypto";
 import path from "node:path";
@@ -199,11 +199,11 @@ export class WorkflowMcpServer {
           const runId = await this.ownRun(id, threadId);
           if (action === "pause" || action === "continue") {
             if (index !== undefined) throw new WorkflowInputError("Omit index for run controls");
-            return { runId, state: await controlRun(workflowDataDir(), runId, action) };
+            return { runId, state: await controlRun(workflowDataDir(), runId, action, workflowSession(threadId)) };
           }
           if (action !== "stop-agent" && action !== "restart-agent") throw new WorkflowInputError("Unknown control action");
           if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 1) throw new WorkflowInputError("Provide a positive agent index");
-          await controlAgent(workflowDataDir(), runId, index, action === "stop-agent" ? "stop" : "restart");
+          await controlAgent(workflowDataDir(), runId, index, action === "stop-agent" ? "stop" : "restart", workflowSession(threadId));
           return { runId, index, action, accepted: true };
         },
       },
@@ -211,7 +211,7 @@ export class WorkflowMcpServer {
         description: "Cancel a running workflow in this project.", properties: { runId: string("Run ID") }, required: ["runId"],
         run: async (args, threadId) => {
           const runId = await this.ownRun(args.runId, threadId);
-          return { runId, state: await controlRun(workflowDataDir(), runId, "cancel") };
+          return { runId, state: await controlRun(workflowDataDir(), runId, "cancel", workflowSession(threadId)) };
         },
       },
     };
@@ -288,7 +288,8 @@ export class WorkflowMcpServer {
     if (script !== undefined || typeof task !== "string" || !task.trim()) {
       throw new WorkflowInputError("Provide a task with optional agentSettings, or just a script");
     }
-    const settings = agentSettings === undefined ? await readAgentSettings(this.root, true) : parseAgentSettings(agentSettings);
+    const project = await readAgentSettings(this.root, true);
+    const settings = withProjectCompaction(project, agentSettings === undefined ? undefined : parseAgentSettings(agentSettings));
     return this.withCapacity(async () => {
       const { readOnlyRunner } = await import("../cli/commands.js");
       const cwd = this.options.cwd;

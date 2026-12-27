@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { runWorkflow, ScriptedAgentRunner, type ScriptedAgentHandler } from "../src/index.js";
+import { buildRunnerResolver, loadProviderConfig, runWorkflow, ScriptedAgentRunner, type ScriptedAgentHandler } from "../src/index.js";
 
 const script = await readFile(new URL("../workflows/ask.js", import.meta.url), "utf8");
+const { config } = await loadProviderConfig(fileURLToPath(new URL("../workflows/readonly.config.mjs", import.meta.url)));
 const task = (id: string, dependsOn: string[] = [], kind = "investigate") =>
   ({ id, question: "Investigate " + id, kind, dependsOn });
 const phase = (name: string, ...tasks: ReturnType<typeof task>[]) => ({ name, tasks });
@@ -15,7 +17,8 @@ async function ask(handler: ScriptedAgentHandler, maxAgents?: unknown, ultra = t
   const runner = new ScriptedAgentRunner(handler);
   const run = await runWorkflow<string>(script, {
     args: { task: "Investigate checkout correctness", ultra, maxAgents },
-    runner, maxAgents: 64, concurrency: 8, agentMaxAttempts: 1,
+    runner: buildRunnerResolver(config, { forProvider: () => runner }),
+    maxAgents: 64, concurrency: 8, agentMaxAttempts: 1,
   });
   return { ...run, calls: runner.calls };
 }
@@ -30,12 +33,15 @@ test("adaptive tasks follow dependencies while independent work runs across phas
 
   const run = await ask(async (call) => {
     if (call.phase === "Plan") {
-      return plan(
-        phase("Choose approach", task("choice", ["design", "timing"], "decision")),
-        phase("Inspect behavior", task("checkout")),
-        phase("Check timing", task("timing")),
-        phase("Develop design", task("design", ["checkout"], "design")),
-      );
+      return JSON.stringify({
+        phases: [
+          phase("Choose approach", task("choice", ["design", "timing"], "decision")),
+          phase("Inspect behavior", task("checkout")),
+          phase("Check timing", task("timing")),
+          phase("Develop design", task("design", ["checkout"], "design")),
+        ],
+        coverage: ["The chosen design accounts for checkout behavior and timing."],
+      });
     }
     started.add(call.phase!);
     if (call.phase === "Check timing") {
@@ -54,22 +60,22 @@ test("adaptive tasks follow dependencies while independent work runs across phas
         ? "decision evidence" : null;
     }
     if (call.phase === "Verify") return review();
+    if (call.phase === "Coverage") {
+      return JSON.stringify({ checks: [{ supported: true, reason: "The decision uses both findings." }], omissions: "" });
+    }
     return "Final answer";
-  }, 7);
+  }, 8);
 
   assert.deepEqual(run.phases, [
-    "Plan", "Inspect behavior", "Check timing", "Develop design", "Choose approach", "Verify", "Synthesize",
+    "Plan", "Inspect behavior", "Check timing", "Develop design", "Choose approach", "Verify", "Coverage", "Synthesize",
   ]);
-  assert.equal(run.agentCount, 7);
+  assert.equal(run.agentCount, 8);
   assert.equal(run.result, "Final answer");
   const calls = new Map(run.calls.map((call) => [call.phase, call]));
-  for (const name of ["Inspect behavior", "Check timing"]) {
-    assert.equal(calls.get(name)!.options.provider, "codex");
-    assert.equal(calls.get(name)!.options.model, "gpt-6.2-sol");
-  }
-  for (const name of ["Plan", "Develop design", "Choose approach", "Verify", "Synthesize"]) {
-    assert.equal(calls.get(name)!.options.provider, "verify");
-    assert.equal(calls.get(name)!.options.model, "gpt-6.3-astra");
+  for (const [name, { options }] of calls) {
+    const decides = name === "Plan" || name === "Choose approach";
+    assert.equal(options.model, decides ? "gpt-6.3-astra" : "gpt-6.2-sol", name);
+    assert.equal(options.effort, "medium", name);
   }
   assert.match(calls.get("Verify")!.prompt, /decision evidence/);
   assert.match(calls.get("Synthesize")!.prompt, /Independent review/);

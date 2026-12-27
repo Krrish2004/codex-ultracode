@@ -242,7 +242,7 @@ export async function workflowLane(project: string, session = workflowSession())
       try {
         const record: RunRecord = JSON.parse(await readFile(path.join(dir, id + ".json"), "utf8"));
         if (record.workflowSession === session && record.status === "running" && record.cwd && projectRoot(record.cwd) === project) {
-          return { record, ...await readRunOverview(home, id) };
+          return { record, ...await readRunOverview(home, id, session) };
         }
       } catch {
         /* The run may have just ended. */

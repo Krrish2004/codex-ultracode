@@ -54,7 +54,7 @@ import type { Board } from "../board.js";
 import { notifyFinished, takeNotifyFlag } from "./detach.js";
 import { parseCheckArgv } from "./check.js";
 import type { Implementation } from "./implementation.js";
-import { readAgentSettings, type AgentSettings } from "../agent-settings.js";
+import { readAgentSettings, withProjectCompaction, type AgentSettings } from "../agent-settings.js";
 import { agentTypeResolver } from "../agent-types.js";
 import { addUsage, EMPTY_USAGE, formatUsage } from "../usage.js";
 import type { UsagePricing } from "../types.js";
@@ -321,7 +321,8 @@ async function executeRun(
       name: input.name ?? options.resumeRecord?.name, scriptPath: input.scriptPath,
       strict, resume: !!options.resumeRecord, implementation: !!options.implementation, ...numericOptions,
     });
-    flags = { ...flags, agentSettings: flags.agentSettings ?? await readAgentSettings(cwd) };
+    const savedSettings = await readAgentSettings(cwd);
+    flags = { ...flags, agentSettings: withProjectCompaction(savedSettings, flags.agentSettings) };
     loadedConfig = await loadProviderConfigForRun(cwd, dataDir, flags, options.implementation !== undefined);
     if (loadedConfig) {
       process.stderr.write(`${dim("▸")} Providers: ${dim(loadedConfig.path)} (${Object.keys(loadedConfig.config.providers).length})\n`);
@@ -564,7 +565,7 @@ async function executeRun(
         contextDir: path.join(dataDir, "contexts"),
         reportDir: path.join(dataDir, "reports"),
         ...(strict ? { strict } : {}),
-        ...(implementation ? { bunPath: "bun" } : flags.bun ? { bunPath: flags.bun } : {}),
+        ...(implementation ? { bunPath: process.env.BUN_PATH ?? "bun" } : flags.bun ? { bunPath: flags.bun } : {}),
       });
       const { scriptPath: completedPath, ...completed } = await cliHooks.run(hooks ?? null, () => controller.run({
         ...input, deferScriptSnapshot: protectPriorRecordOnFailure,
@@ -860,7 +861,7 @@ export async function doctorCommand(flags: RunFlags): Promise<number> {
     process.stdout.write(`${good ? green("✓") : yellow("!")} ${label}${good || !hint ? "" : `\n    ${dim(hint)}`}\n`);
   };
 
-  const bun = await tryExec("bun", ["--version"]);
+  const bun = await tryExec(process.env.BUN_PATH ?? "bun", ["--version"]);
   required(bun.ok, `Bun runtime${bun.ok ? ` (${bun.out.trim()})` : ""}`, "Install Bun: https://bun.sh — workflows execute in a Bun child process.");
 
   const dataDir = workflowDataDir();
@@ -896,7 +897,7 @@ export async function doctorCommand(flags: RunFlags): Promise<number> {
   if (piCommands.size === 0) piCommands.add(process.env.CODEX_WORKFLOW_PI_COMMAND ?? "pi");
 
   // Probe each backend CLI; required when the config uses it, otherwise just informational.
-  const codex = await tryExec("codex", ["--version"]);
+  const codex = await tryExec(process.env.CODEX_WORKFLOW_CODEX_COMMAND ?? "codex", ["--version"]);
   // codex auth also works via an API-key env var (not just `codex login`), so an absent auth.json is
   // only a hint, never a hard failure on its own.
   const authFile = await pathExists(path.join(os.homedir(), ".codex", "auth.json"));

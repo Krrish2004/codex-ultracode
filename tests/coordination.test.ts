@@ -6,6 +6,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Board, boardPath } from "../src/board.js";
 import { extractTokenBudget, parseTokenBudget } from "../src/budget.js";
@@ -13,7 +14,7 @@ import { runBench } from "../src/cli/bench.js";
 import { composeScript } from "../src/cli/compose.js";
 import { openControl } from "../src/cli/control.js";
 import { notifyFinished } from "../src/cli/detach.js";
-import { runWorkflow, ScriptedAgentRunner } from "../src/index.js";
+import { buildRunnerResolver, loadProviderConfig, runWorkflow, ScriptedAgentRunner } from "../src/index.js";
 import { serveMcp, WorkflowMcpServer } from "../src/mcp/server.js";
 import { parseWorkflowScript } from "../src/parser.js";
 import { assertStrictScript } from "../src/strict.js";
@@ -118,9 +119,50 @@ test("compose returns only a valid strict script and explains rejections to the 
   const prompts: string[] = [];
   const replies = ["not a script", `${good} + Date.now()`, good];
   const runner = new ScriptedAgentRunner((call) => { prompts.push(call.prompt); return { script: replies[prompts.length - 1] }; });
-  assert.equal((await composeScript("do it", runner, process.cwd())).script, good);
+  const { config } = await loadProviderConfig(fileURLToPath(new URL("../workflows/readonly.config.mjs", import.meta.url)));
+  const resolve = buildRunnerResolver(config, { forProvider: () => runner });
+  assert.equal((await composeScript("do it", resolve, process.cwd(), undefined, {})).script, good);
+  for (const { options } of runner.calls) {
+    assert.equal(options.provider, "codex");
+    assert.equal(options.model, "gpt-6.2-sol");
+    assert.equal(options.effort, "medium");
+  }
   assert.match(prompts[2]!, /rejected: strict mode does not allow Date\.now/);
+  const overrideRunner = new ScriptedAgentRunner(() => ({ script: good }));
+  const overrideResolve = buildRunnerResolver(config, { forProvider: () => overrideRunner });
+  await composeScript("do it", overrideResolve, process.cwd(), undefined, {
+    all: { model: "gpt-6.3-astra", effort: "high" },
+  });
+  const { options } = overrideRunner.calls[0]!;
+  assert.equal(options.provider, "codex");
+  assert.equal(options.model, "gpt-6.3-astra");
+  assert.equal(options.effort, "high");
   await assert.rejects(composeScript("x", new ScriptedAgentRunner(() => ({ script: "bad" })), process.cwd()), /no valid script after 3/);
+});
+
+test("compose CLI uses the verify provider in custom configs", { skip: process.platform === "win32" }, async (t) => {
+  const cwd = await dir(t);
+  const fakeGemini = path.join(cwd, "fake-gemini.cjs");
+  await writeFile(fakeGemini, `#!/usr/bin/env node
+require("node:fs").readFileSync(0, "utf8");
+const model = process.argv[process.argv.indexOf("--model") + 1];
+const script = "export const meta = { name: '" + model + "', description: 'test' }\\nreturn 1";
+console.log(JSON.stringify({ response: JSON.stringify({ script }) }));
+`);
+  await chmod(fakeGemini, 0o755);
+  const verify = { backend: "gemini", model: "custom-verify", geminiCommand: fakeGemini, yolo: false };
+  const codex = { ...verify, model: "custom-codex" };
+  const config = path.join(cwd, "custom.config.mjs");
+  const env: NodeJS.ProcessEnv = { ...process.env, CODEX_WORKFLOW_HOME: path.join(cwd, "data") };
+  delete env.CODEX_WORKFLOW_FAKE_AGENT;
+  for (const providers of [{ verify }, { verify, codex }]) {
+    await writeFile(config, `export default ${JSON.stringify({ providers })}`);
+    const { stdout } = await exec(process.execPath, [
+      cli, "compose", "--config", config, "--cwd", cwd, "--json", "--", "Draft a workflow",
+    ], { env });
+    const { scriptPath } = JSON.parse(stdout) as { scriptPath: string };
+    assert.equal(parseWorkflowScript(await readFile(scriptPath, "utf8")).meta.name, "custom-verify");
+  }
 });
 
 test("the example in the authoring guide is valid and runs", async () => {
@@ -212,8 +254,12 @@ test("the CLI runs in the background, waits, and reports a dead run", async (t) 
   const started = JSON.parse((await run("run", "w.js", "--detach", "--json", "--budget", "2k")).stdout);
   const waited = JSON.parse((await run("wait", started.runId, "--json", "--timeout", "30")).stdout);
   assert.deepEqual([waited.state, waited.result], ["completed", { spent: 2000 }]);
-  for (let i = 0; i < 50 && !(await readFile(path.join(cwd, "notice"), "utf8").catch(() => "")); i++) await new Promise((r) => setTimeout(r, 100));
-  assert.match(await readFile(path.join(cwd, "notice"), "utf8"), /Workflow completed[\s\S]*wf_/);
+  if (process.platform === "linux") {
+    for (let i = 0; i < 50 && !(await readFile(path.join(cwd, "notice"), "utf8").catch(() => "")); i++) await new Promise((r) => setTimeout(r, 100));
+    assert.match(await readFile(path.join(cwd, "notice"), "utf8"), /Workflow completed[\s\S]*wf_/);
+  } else {
+    await assert.rejects(readFile(path.join(cwd, "notice")), { code: "ENOENT" });
+  }
   await assert.rejects(run("run", "missing.js", "--detach"), /not found/);
   await writeFile(path.join(data, "runs", "wf_dead.json"), JSON.stringify({ runId: "wf_dead", name: "d", status: "running", source: "inline", startedAt: 1 }));
   await assert.rejects(run("wait", "wf_dead"), (error: any) => error.code === 1 && /interrupted/.test(error.stdout));

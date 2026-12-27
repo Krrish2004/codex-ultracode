@@ -20,10 +20,9 @@ if (!Number.isSafeInteger(maxAgents) || maxAgents < 3 || maxAgents > 64) {
 const taskLimit = maxAgents <= 6 ? Math.min(3, maxAgents - 2) : Math.min(16, maxAgents - 4);
 const maxRepairs = 3;
 const request = "\nImplementation request: " + JSON.stringify(task);
-const reviewModel = { provider: "review", model: "gpt-6.3-astra" };
-const writeModel = args.design
-  ? { provider: "design", model: "gpt-6.3-astra" }
-  : { provider: "write", model: "gpt-6.2-sol" };
+const planModel = { provider: "plan", model: "gpt-6.3-astra" };
+const reviewModel = { provider: "review", model: "gpt-6.2-sol" };
+const writeModel = { provider: args.design ? "design" : "write", model: "gpt-6.2-sol" };
 
 phase("Plan");
 const plan = await agent(
@@ -32,7 +31,7 @@ const plan = await agent(
   "Use each path only once, include planned new files, and never list directories or globs. " +
   "Group changes into one task if they cannot be implemented independently. " +
   "Use lowercase alphanumeric task IDs with optional hyphens." + request,
-  { ...reviewModel, label: "Plan implementation", agentType: "implement:plan" },
+  { ...planModel, label: "Plan implementation", agentType: "implement:plan" },
 );
 
 if (plan?.ready !== true || !Array.isArray(plan.tasks) || !plan.tasks.length || plan.tasks.length > taskLimit) {

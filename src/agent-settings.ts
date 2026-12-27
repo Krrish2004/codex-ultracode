@@ -144,3 +144,10 @@ export async function writeAgentSettings(cwd: string, settings: AgentSettings, s
   await atomicWriteFile(sessionOnly ? session! : settingsPath(cwd), JSON.stringify(parseAgentSettings(settings)) + "\n");
   if (!sessionOnly && session) await rm(session, { force: true });
 }
+
+// Replacing model choices must not reset a saved context threshold.
+export function withProjectCompaction(saved: AgentSettings, replacement?: AgentSettings): AgentSettings {
+  if (!replacement) return saved;
+  if (replacement.autoCompactTokens !== undefined || saved.autoCompactTokens === undefined) return replacement;
+  return { ...replacement, autoCompactTokens: saved.autoCompactTokens };
+}

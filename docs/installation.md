@@ -1,100 +1,44 @@
 # Install Codex Ultracode
 
-## Portable setup
+## Release candidate
 
-Install Node.js 22.13 or later with npm, then run this command in PowerShell, Command Prompt, or a Unix shell.
+Version 0.2.0-rc.1 targets Apple Silicon only. The other platform commands describe future builds. The plain `codex` integration requires the patched client from a matching archive. The published 0.1.1 installer and legacy `install.sh` have different capabilities. Do not use either to verify this candidate.
 
-```sh
-npx -y codex-ultracode@latest setup
-```
+From an extracted archive you trust, run **one** command in its root.
 
-Portable setup is available from version 0.1.1. To install directly from the GitHub main branch, use `npx -y --allow-remote=root https://codeload.github.com/Krrish2004/codex-ultracode/tar.gz/main setup`.
+| Environment | Command |
+| --- | --- |
+| macOS or Linux | `./setup` |
+| Windows PowerShell | `.\setup.cmd` |
 
-The package carries TypeScript and viewer sources plus dependency locks. Setup uses npm to install build dependencies, compiles the CLI and viewer locally, and selects a prebuilt Bun runtime and Codex CLI for your operating system and CPU. It needs registry access. It does not compile Bun or Codex from Rust source. From a source checkout, run `node bin/codex-ultracode.mjs setup` with Node and npm installed.
+Setup runs the bundled Node, validates the stock client and a five-agent simulation, registers the workflow MCP server and skills, and creates a managed command directory. The bundle contains the patched and stock clients, execution helper, Git, Bun, Node, workflow code and web viewer. No tmux, separate runtime installation or login is required for the offline demo. Local archives and their SHA-256 files are for testing. A checksum alone does not establish who produced an archive.
 
-| Platform | CPU | Portable setup |
-| --- | --- | --- |
-| Windows | x64, ARM64 | Native Node and Bun, .cmd launchers, direct Node MCP startup |
-| macOS | Intel, Apple silicon | Shell launchers and MCP |
-| Linux | x64, ARM64 | glibc or musl Bun build and shell launchers |
+Setup needs an executable user directory, space for staging plus a backup, and permission to edit user shell profiles. It preserves a pre-existing command in `~/.local/bin`. Profile blocks prioritize the managed commands in new Bash, Zsh and Fish sessions. Windows uses the user PATH and PowerShell profiles. Check for aliases, earlier system PATH entries and restricted shell profiles if another client launches. Shell completions and in-chat slash completion are separate.
 
-Open a fresh Codex chat and type `$ultracode` followed by your request. The portable install keeps an existing Codex command. If none was found it provides one beside `codex-workflow`. To use the commands by name, include `~/.local/bin` on PATH. In PowerShell you can run `& "$HOME/.local/bin/codex-workflow.cmd" demo --json` directly. In a Unix shell run `"$HOME/.local/bin/codex-workflow" demo --json`. No shell profile changes are required for MCP.
-
-Portable setup does not install the custom Codex terminal frontend. Windows lacks the Unix socket controls for pause, resume and cancellation. Git worktree and patch features that require Unix permissions may also be unavailable there. Use the offline demo to check the installation without spending model credits.
-
-## Optional native terminal on x86-64 Ubuntu or Debian
-
-On a fresh installation, use `npx -y codex-ultracode@latest setup --native` for the tmux launcher and native terminal enhancements. Uninstall the portable edition first if switching. Without Node.js, the standalone Linux installer can bootstrap its own runtimes.
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/Krrish2004/codex-ultracode/main/install.sh | bash
-```
-
-This Linux installer needs Bash, curl, flock, tar, dpkg, access to GitHub and npm, and about 4 GB free. It may ask for sudo to install tmux or OpenSSL. Open a new terminal and run `codex`. Sign in on first use.
-
-- Type `/effort`, press **Tab**, then **s** to enable Ultracode for this session or **Enter** to
-  save the project preference. Use ←/→ or the mouse to adjust main model effort on the native client. The standalone editor controls workflow defaults.
-- For a single request, include `ultracode` in your prompt. **Alt+W** ignores it for this turn.
-- Open `/workflows` to inspect active and saved runs. Use **Esc** to return to chat.
-- Open `/config` to change workflow preferences, or `/Config` for Codex preferences.
-- Press **m** inside the panel to select a model and effort for all agents, an individual
-  call, a phase, or a label. Rules apply to future workflow runs.
+Setup stops at an unmanaged checkout in `~/.local/share/codex-dynamic-workflows`, conflicting skills, or modified managed files. Preserve that installation and use an isolated account for testing. Automatic migration of arbitrary Git checkouts is unsupported.
 
 ## Verify
 
-```bash
-codex --version
-codex mcp get codex-workflow
-codex-workflow demo --json
-```
+Open a new terminal. Run `codex-ultracode doctor --json` and check the executable paths and versions. Run `codex-workflow agents compact` from the desired project. Then launch `codex`.
 
-The installer already runs the offline demo in an isolated data directory. It uses five
-simulated agents and needs no login. For an optional live check after signing in, run:
+1. Type `/eff` and press Tab. Enter opens the picker and Esc dismisses it.
+2. Complete `/workflows`, press Enter and then **d**. Inspect the simulated agents. Press **q** to return to the chat. Reopen the dashboard to inspect the saved run.
+3. Use `codex login` when ready for live models. Use `codex-stock` for the original client. Noninteractive utility commands pass through to stock Codex.
 
-```bash
-codex-workflow self-test --live
-```
+Managed interactive sessions request compaction at 400,000 tokens by default. Explicit settings take precedence. Codex 0.180.0 caps the threshold at 90% of the active window. Doctor estimates this from the local catalog when available. A different profile or window can change the actual limit. The cached model check is offline and cannot establish live availability.
 
-This spends Codex usage on two arithmetic prompts. It verifies two distinct sessions,
-concurrent execution, pause, and continue. It runs outside your project with a temporary
-home and the bundled read-only configuration. It uses API key authentication or a temporary
-private copy of the Codex file credential, then removes the test directory. It does not
-verify access to your repository. If a project run is denied, review the requested data
-and permissions. An offline demo does not establish that a live run succeeded.
+The shipped pins are `gpt-6.3-astra` for planning and decisions and `gpt-6.2-sol` for other work, both medium. Native routing uses Plan mode and selected leading phrases such as “plan ” or “decide ” when using the managed default. Use Plan mode for ambiguous requests. An explicit chat model or profile can disable automatic model selection. Workflow agents resolve their own settings. See the [design and remaining release gates](one-command-install.md).
 
 ## Updates and removal
 
-Run the same installation command to update. Finish any active workflows before updating.
-The installer stages and checks a fresh build before replacing the previous application.
-Existing Codex login, unrelated TOML settings and workflow history are preserved.
-Conflicting registrations are reported instead of silently replacing a different server or footer.
-Use the same CODEX_HOME for setup, updates and uninstall. Run
+Run setup from a newer verified archive to update. Keep the original CODEX_HOME. Close running clients first. `codex-ultracode rollback` restores the preceding compatible managed payload. `codex-ultracode uninstall` removes the managed installation, its profile blocks, and matching integration entries. Keep backups of personal configurations.
 
-```sh
-npx -y codex-ultracode@latest uninstall
-```
+## Release engineering
 
-The portable installer checks its command and skill files before replacing or removing them. Move conflicting files aside and retry. It leaves workflow history and unrelated Codex settings in place. The native installer saves originals under `~/.local/share/codex-ultracode-installer/original` and restores them on removal. Without npm, remove the native edition with `~/.local/share/codex-dynamic-workflows/install.sh --uninstall`.
+Build each target with the manual Native release candidates workflow. For a local build use `npm ci --ignore-scripts`, `python3 native/build-native.py` and `npm run bundle` with the target prerequisites in the workflow. Windows also needs the workflow shim. Musl requires a matching Git distribution in ULTRACODE_GIT_DIR and an appropriate Node runtime. Check the target receipt and run the packaged installer in a clean account before distribution.
 
-## Native installation layout
+The matrix targets macOS, Windows and Linux (glibc and musl), each on x64 and ARM64. A listed job does not establish platform support. Native Windows terminal behavior and the other non-Apple-Silicon builds still need verification.
 
-| Location | Contents |
-| --- | --- |
-| `~/.local/bin` | codex, codex-stock, codex-workflow and codex-ultra |
-| `~/.local/share/codex-dynamic-workflows` | Built application, pinned Node and Bun runtimes, docs, skills and optional native frontend |
-| `~/.codex` or CODEX_HOME | MCP registration, native status line selection and two skill links |
-| `~/.codex-workflow` | Project preferences, journals and run records |
+After all eight archives pass, the release maintainer can run `node maintenance/sign-release.mjs` with ULTRACODE_SIGNING_KEY_FILE pointing to an external Ed25519 key. Generate standalone setup commands with `node maintenance/bootstrap.mjs`. Verify that the npm package carries the matching release index and that the versioned release assets are available before publishing. The intended npm entry point is `npx -y codex-ultracode@latest setup` with Node 22.13+ and npm. It verifies a version-specific signed archive before extraction. Source packages without a signed index fail closed. CODEX_ULTRA_DEVELOPMENT=1 is for installer tests and omits the native client.
 
-Interactive `codex` opens the integrated client. `codex-stock` runs the original client.
-Noninteractive commands, remote sessions, managed worktrees and services use the stock CLI.
-A fresh PC gets Codex 0.180.0. If your existing Codex version differs, the launcher keeps
-your version. Native transcript cards and command discovery require the matching custom
-frontend and glibc 2.39 or later. On older distributions that can run the pinned Node and
-Bun versions, the launcher can still recognize fully typed commands. Use
-`codex-workflow effort` or `codex-workflow tui` directly if your terminal uses a different prompt.
-
-If `command -v codex` does not print `~/.local/bin/codex` under your home directory, put
-`export PATH="$HOME/.local/bin:$PATH"` after any other PATH setup in your shell profile.
-The installer configures Bash and existing Zsh startup files. If a custom developer prompt
-prevents automatic routing, use the explicit `$ultracode` skill. See the
-[native frontend notes](native-frontend.md) and [workflow guide](ultracode.md).
+For a single tested prerelease target, run `node maintenance/sign-release.mjs darwin-arm64`. This mode requires an rc version and uses a one-time in-memory signing key if no external key is configured. The npm artifact carries the verification key. The standalone checksum and index from the same download location do not independently authenticate one another. Stable builds still require the full matrix and an external key.

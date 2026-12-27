@@ -42,7 +42,7 @@ for ((i=0; i<count; i++)); do
   esac
   if [[ $override == *developer_instructions*=* ]]; then custom_instructions=true; fi
 done
-set -- "${args[@]}"
+set -- ${args[@]+"${args[@]}"}
 if [[ ! -d "$project" ]]; then
   echo 'codex-ultra needs a valid directory for -C / --cd.' >&2
   exit 2
@@ -76,7 +76,7 @@ if [[ -n ${CODEX_ULTRA_DEFAULT:-} ]]; then
 elif [[ -z $profile && -f "$config/codex-ultra.config.toml" ]]; then
   set -- --profile codex-ultra "$@"
 else
-  set -- -c 'model="gpt-6.2-sol"' -c 'model_reasoning_effort="high"' "$@"
+  set -- -c 'model="gpt-6.2-sol"' -c 'model_reasoning_effort="medium"' "$@"
 fi
 if [[ $custom_instructions == false ]]; then
   guidance='In this codex-ultra session, check `codex-workflow ultracode status --short` in the launch directory at the start of each substantive user task. When the prompt mentions ultracode, check `codex-workflow ultracode status --json`. A true ignoreKeyword disables the one-turn trigger. Honor per-turn routing reminders and keyword suppression, including backtick-quoted mentions. When ON or explicitly requested, use the codex-dynamic-workflows skill for substantive work. Prefer the codex-workflow MCP ask tool with parallel=true and workflow_status for updates. When completion=mailbox, yield when waiting and retrieve the result once on notification instead of polling. For session overrides, pass the effective settings from codex-workflow agents show as agentSettings. If MCP is unavailable, run codex-workflow ask --mode ultra --json with the task as a single literal argument after --. For explicit live diagnostics use codex-workflow self-test --live with synthetic inputs. Add --design for design and decision-making tasks to use Astra 6.3 at the configured effort. Verify findings and finish requested changes yourself. Skip workflows for simple, sensitive or restricted tasks or when the user requests it. Use /effort and Tab for Ultracode, and /workflows to inspect runs. Respect existing permissions. Never start a nested workflow from a workflow agent.'
@@ -149,7 +149,7 @@ if ((height < 3)); then
 fi
 dock_height=$((height > 24 ? 12 : height / 2))
 dock=$(tmux split-window -vf -t "$main" -l "$dock_height" -c "$CODEX_ULTRA_PROJECT" \
-  -PF '#{pane_id}' "${options[@]}" -- codex-workflow "${args[@]}")
+  -PF '#{pane_id}' ${options[@]+"${options[@]}"} -- codex-workflow "${args[@]}")
 tmux set-option -pq -t "$dock" @workflow-owner "$thread"
 tmux set-option -wq -t "$window" @ultracode-dock "$dock"
 if ((height < 12)); then tmux resize-pane -Z -t "$dock"; fi

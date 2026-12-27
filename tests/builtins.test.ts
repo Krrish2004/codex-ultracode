@@ -21,15 +21,17 @@ test("built-in provider runs read-only Codex using the existing login", async ()
   const { config } = await loadProviderConfig(fileURLToPath(location));
   assert.equal(config.default, "codex");
   const provider = config.providers.codex!;
-  assert.equal(provider.backend, "codex");
   assert.equal(provider.model, "gpt-6.2-sol");
-  assert.equal(provider.reasoning, "high");
-  assert.equal(config.providers.verify?.model, "gpt-6.3-astra");
-  assert.equal(config.providers.verify?.reasoning, "xhigh");
-  assert.equal(provider.approval, "never");
-  assert.equal(provider.sandbox, "read-only");
-  assert.equal(provider.networkAccess, false);
-  assert.equal(provider.webSearch, false);
+  assert.ok(Object.values(config.providers).some(({ model }) => model === "gpt-6.3-astra"));
+  for (const [name, def] of Object.entries(config.providers)) {
+    assert.equal(def.backend, "codex", name);
+    assert.equal(def.reasoning, "medium", name);
+    assert.equal(def.approval, "never", name);
+    assert.equal(def.sandbox, "read-only", name);
+    assert.equal(def.networkAccess, false, name);
+    assert.equal(def.webSearch, false, name);
+    assert.equal(def.mcp, false, name);
+  }
 });
 
 test("ask without Ultracode sends a single read-only request and rejects empty inputs", async () => {

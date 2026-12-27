@@ -1,6 +1,6 @@
 {
   "name": "codex-ultracode",
-  "version": "0.1.1",
+  "version": "0.2.0-rc.1",
   "type": "module",
   "description": "Run parallel agents, verify results and inspect live workflows inside the Codex terminal.",
   "license": "MIT",
@@ -64,12 +64,18 @@
     "bin/portable.mjs",
     "bin/runtime/package.json",
     "bin/runtime/npm-lock.json",
+    "bin/runtime/node.mjs",
+    "bin/runtime/node.sha256",
     "src",
     "web-src",
     "tsconfig.json",
     "tsconfig.web.json",
     "vite.config.ts",
-    "bin/portable-cli.mjs"
+    "bin/portable-cli.mjs",
+    "bin/session.mjs",
+    "bin/shells.mjs",
+    "bin/release.mjs",
+    "release-index.json"
   ],
   "scripts": {
     "build": "npm run build:web && tsc -p tsconfig.json",
@@ -77,11 +83,12 @@
     "prepare": "npm run build",
     "serve": "npm run build && node dist/cli.js serve",
     "test": "npm run build && npm run test:unit",
-    "test:unit": "tsx --test \"tests/*.test.ts\"",
+    "test:unit": "tsx --test \"tests/*.test.ts\" \"tests/*.test.mjs\"",
     "test:deepresearch": "tsx --test tests/deep-research-compat.test.ts",
     "typecheck": "tsc -p tsconfig.test.json && tsc -p tsconfig.web.json",
     "prepack": "node --input-type=module -e \"import { mkdirSync, copyFileSync } from 'node:fs'; mkdirSync('dist',{recursive:true}); copyFileSync('package-lock.json','dist/install-lock.json')\"",
-    "test:install": "node tests/portable-install.mjs"
+    "test:install": "node tests/portable-install.mjs",
+    "bundle": "npm run build && node maintenance/bundle.mjs"
   },
   "dependencies": {
     "@openai/codex-sdk": "0.180.0",

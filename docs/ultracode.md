@@ -2,7 +2,7 @@
 
 ## Use it in Codex
 
-When the standalone default launcher is installed, use `codex` or `codex resume` with your usual model and profile. `codex-stock` opens the original CLI directly. Scripts, SDK calls and service commands use stock Codex automatically. The optional `codex-ultra` entry point selects its own profile. At an empty Codex prompt, type `/ultracode` and press **Space** to insert `$ultracode`. **Tab** and **Enter** also expand the command when it is typed on its own. Type your task and press **Enter** to submit it. This invokes Ultracode for one task. Use `/effort` and Tab to toggle the project preference.
+With the release candidate installed, run `codex` or `codex resume`. Type `/eff` or `/work` and press Tab to complete the command. Open `/workflows` and press **d** to try the offline demo. Use `/effort` and Tab to toggle the project preference. Use `codex-stock` to open the original client. Scripts, SDK calls and service commands use stock Codex automatically.
 
 In a regular Codex chat or an existing session, type `$ultracode` followed by the task directly. The user-level skill is installed in `~/.codex/skills/ultracode/` and runs `~/.local/bin/codex-workflow` from the intended project directory.
 
@@ -25,7 +25,7 @@ Use the installed executable from the project directory or supply `--cwd`. The e
 
 The planner proposes named phases with tasks and dependencies. The runner validates the plan and can start independent tasks together as their prerequisites finish, including tasks in different phases. If a prerequisite returns no evidence, the runner skips dependent tasks and reports the gap. An unusable plan falls back to scoped questions. A reviewer cross-checks the findings and can request a targeted evidence follow-up when the budget allows. The final answer identifies gaps.
 
-Routine investigation uses GPT-6.2-Sol at high effort. Planning, design and decision tasks, verification, and synthesis use GPT-6.3-Astra at xhigh. `--design` asks the planner to address design decisions explicitly and uses Astra for direct answers and fallback questions. Adaptive plans still route each role by its task kind.
+Planning and explicit decisions use GPT-6.3 Astra at medium effort. Building, investigation, verification, synthesis and all other work use GPT-6.2 Sol at medium effort. Use `--design` to ask the planner to address design decisions.
 
 `--size` gives the planner a target for the total calls in an Ultracode question. The default is `medium`, and the hard call cap still applies.
 

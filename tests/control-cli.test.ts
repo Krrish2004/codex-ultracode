@@ -10,7 +10,7 @@ import type { RunRecord } from "../src/run-store.js";
 import type { WorkflowProgressEvent } from "../src/types.js";
 
 const CLI = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
-const options = { skip: process.platform === "win32", timeout: 30_000 };
+const options = { timeout: process.platform === "win32" ? 90_000 : 30_000 };
 const WORKFLOW = `export const meta = { name: 'cli_controls', description: 'Exercise live CLI control' }
 const delay = ms => Bun.sleep(ms)
 
@@ -27,7 +27,7 @@ function startCli(dir: string, ...args: string[]) {
   const child = spawn(process.execPath, [CLI, ...args], {
     cwd: dir,
     env: { ...process.env, CODEX_WORKFLOW_HOME: dir, CODEX_WORKFLOW_FAKE_AGENT: "1", NO_COLOR: "1" },
-    timeout: 15_000,
+    timeout: process.platform === "win32" ? 45_000 : 15_000,
   });
   const result = new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
     let stdout = "";
@@ -45,7 +45,7 @@ async function whenReady<T>(
   description: string,
   check: () => Promise<T | undefined>,
 ): Promise<T> {
-  const deadline = Date.now() + 8_000;
+  const deadline = Date.now() + (process.platform === "win32" ? 25_000 : 8_000);
   while (Date.now() < deadline) {
     if (run.child.exitCode !== null || run.child.signalCode !== null) {
       const result = await run.result;

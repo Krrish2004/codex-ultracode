@@ -1,9 +1,11 @@
-import { createHash } from "node:crypto";
-import { lstat, mkdir, realpath, unlink } from "node:fs/promises";
-import { createConnection, createServer, type Server, type Socket } from "node:net";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { WorkflowAbortError } from "../errors.js";
+import { isMissing, readTrustedFileSync, trustedDirectory } from "../ipc/permissions.js";
+import { controlEndpoint, exchangeLocal, listenLocal, type LocalEndpoint } from "../ipc/transport.js";
+import { runsDir } from "../paths.js";
+import { sanitizeRunId, type RunRecord } from "../run-store.js";
+import { projectRoot, workflowSession } from "./ultracode.js";
+import { mailboxProject } from "./wake.js";
 
 export type ControlAction = "pause" | "continue" | "cancel" | "status";
 export type ControlState = "running" | "paused" | "cancelling";
@@ -72,75 +74,60 @@ export class AgentControls {
   }
 }
 
-const TIMEOUT_MS = 1500;
-const MAX_PATH_BYTES = 103;
-const MAX_MESSAGE_BYTES = 32;
+const limits = { timeoutMs: 1500, requestBytes: 32, replyBytes: 128 };
 
-// A private directory protects the IPC endpoint even with a permissive process umask.
-// Hash the full path and id so long paths and arbitrary run names cannot alias a socket.
-async function socketPath(dataDir: string, runId: string, create: boolean): Promise<string> {
-  const uid = process.getuid?.();
-  if (uid === undefined) throw new Error("Workflow controls require Unix domain sockets");
-  if (create) await mkdir(dataDir, { recursive: true, mode: 0o700 });
-  const root = await realpath(dataDir);
-  const name = createHash("sha256").update(root).update("\0").update(runId).digest("hex").slice(0, 32) + ".sock";
-  let dir = path.join(root, "control");
-  if (Buffer.byteLength(path.join(dir, name)) > MAX_PATH_BYTES) {
-    dir = path.join(tmpdir(), "codex-workflow-" + uid);
-    // macOS commonly has a per-user TMPDIR longer than the socket limit.
-    if (process.platform === "darwin" && Buffer.byteLength(path.join(dir, name)) > MAX_PATH_BYTES) {
-      dir = path.join("/tmp", "codex-workflow-" + uid);
+function runEndpoint(dataDir: string, runId: string, create: boolean, owner?: string): LocalEndpoint {
+  // Library users can open a controller without a run store. CLI runs publish
+  // their owning project and chat in a run record before binding the controller.
+  let run: RunRecord | undefined;
+  if (runId && runId.length <= 180 && sanitizeRunId(runId) === runId && runId !== "." && runId !== "..") {
+    try {
+      const dir = path.resolve(runsDir(dataDir));
+      const file = path.join(dir, runId + ".json");
+      if (process.platform !== "win32") trustedDirectory(dir, "owner-write");
+      // On Windows the file check covers ancestor ACLs and reparse points.
+      run = JSON.parse(readTrustedFileSync(file, "owner-write", 32 * 1024 * 1024).toString("utf8"));
+      if (!run || (run.runId !== undefined && run.runId !== runId) ||
+          typeof run.cwd !== "string" || !path.isAbsolute(run.cwd) ||
+          (run.workflowSession !== undefined && typeof run.workflowSession !== "string")) {
+        throw new Error("Invalid workflow control identity");
+      }
+    } catch (error) {
+      if (!isMissing(error)) throw error;
     }
   }
-  const endpoint = path.join(dir, name);
-  if (Buffer.byteLength(endpoint) > MAX_PATH_BYTES) throw new Error("Workflow control socket path is too long");
-  if (create) await mkdir(dir, { recursive: true, mode: 0o700 });
-  const info = await lstat(dir);
-  if (!info.isDirectory() || info.uid !== uid || (info.mode & 0o077) !== 0) {
-    throw new Error("Expected a private workflow control directory at " + dir);
-  }
-  return endpoint;
-}
-
-// One short message per direction, delimited by the sender closing its write half.
-function receive(socket: Socket, complete: (message: string) => void, maxBytes = MAX_MESSAGE_BYTES): void {
-  let text = "";
-  socket.setTimeout(TIMEOUT_MS, () => socket.destroy(new Error("Workflow control timed out")));
-  socket.on("data", (chunk: Buffer) => {
-    if (text.length + chunk.length > maxBytes) {
-      socket.destroy(new Error("Invalid workflow control message"));
-      return;
+  const project = run?.cwd && projectRoot(run.cwd);
+  const session = run?.workflowSession ?? (run ? undefined : workflowSession());
+  if (!create && run) {
+    // MCP may supply the thread in request metadata instead of the process
+    // environment. In that case its ownRun check has already scoped the request.
+    const scoped = !!process.env.CODEX_THREAD_ID || session?.startsWith("launcher:");
+    const caller = owner ?? (scoped ? workflowSession() : undefined);
+    const runtime = process.env.CODEX_ULTRA_RUNTIME;
+    if ((session && caller && caller !== session) || (runtime && project !== mailboxProject(runtime))) {
+      throw new Error("Workflow control identity does not match this project or thread");
     }
-    text += chunk.toString("latin1");
-  });
-  socket.once("end", () => complete(text));
-}
-
-function exchange(endpoint: string, message: string, maxReplyBytes?: number): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const socket = createConnection(endpoint, () => socket.end(message));
-    socket.once("error", reject);
-    receive(socket, resolve, maxReplyBytes);
-  });
+  }
+  return controlEndpoint(dataDir, runId, create, JSON.stringify([project ?? null, session ?? null]));
 }
 
 function isControlState(state: unknown): state is ControlState {
   return state === "running" || state === "paused" || state === "cancelling";
 }
 
-async function request(endpoint: string, action: ControlAction): Promise<ControlState> {
-  const state = await exchange(endpoint, action);
+async function request(endpoint: LocalEndpoint, action: ControlAction): Promise<ControlState> {
+  const state = await exchangeLocal(endpoint, action, limits);
   if (isControlState(state)) return state;
   throw new Error("Invalid workflow control response");
 }
 
-export async function controlRun(dataDir: string, runId: string, action: ControlAction): Promise<ControlState> {
-  return request(await socketPath(dataDir, runId, false), action);
+export async function controlRun(dataDir: string, runId: string, action: ControlAction, owner?: string): Promise<ControlState> {
+  return request(runEndpoint(dataDir, runId, false, owner), action);
 }
 
-export async function readRunOverview(dataDir: string, runId: string): Promise<RunOverview> {
-  const endpoint = await socketPath(dataDir, runId, false);
-  const response = await exchange(endpoint, "overview", 128);
+export async function readRunOverview(dataDir: string, runId: string, owner?: string): Promise<RunOverview> {
+  const endpoint = runEndpoint(dataDir, runId, false, owner);
+  const response = await exchangeLocal(endpoint, "overview", limits);
   // Older runs close the connection without a reply for an unknown command.
   if (!response) return { state: await request(endpoint, "status") };
   const { state, metrics } = JSON.parse(response);
@@ -153,10 +140,10 @@ export async function readRunOverview(dataDir: string, runId: string): Promise<R
 }
 
 /** Acknowledges that the active attempt accepted an interruption. */
-export async function controlAgent(dataDir: string, runId: string, index: number, action: AgentAction): Promise<void> {
+export async function controlAgent(dataDir: string, runId: string, index: number, action: AgentAction, owner?: string): Promise<void> {
   if (!Number.isSafeInteger(index) || index < 1) throw new Error("Invalid agent index");
   if (action !== "stop" && action !== "restart") throw new Error("Invalid agent control action");
-  const response = await exchange(await socketPath(dataDir, runId, false), `agent:${action}:${index}`);
+  const response = await exchangeLocal(runEndpoint(dataDir, runId, false, owner), `agent:${action}:${index}`, limits);
   if (response === "ok") return;
   if (response === "inactive") throw new Error(`Agent ${index} has no active attempt accepting controls`);
   if (response === "cancelling") throw new Error("Workflow is cancelling");
@@ -174,34 +161,6 @@ function parseAgentAction(message: string): { action: AgentAction; index: number
   return { action, index };
 }
 
-function listen(server: Server, endpoint: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(endpoint, () => {
-      server.off("error", reject);
-      resolve();
-    });
-  });
-}
-
-// The CLI holds the per-run lock during setup and teardown. A crashed owner can
-// leave a socket inode behind. Only remove it after a refused connection.
-async function bind(server: Server, endpoint: string): Promise<void> {
-  try {
-    await listen(server, endpoint);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EADDRINUSE" || !(await lstat(endpoint)).isSocket()) throw error;
-    try {
-      await request(endpoint, "status");
-    } catch (probeError) {
-      if ((probeError as NodeJS.ErrnoException).code !== "ECONNREFUSED") throw error;
-      await unlink(endpoint);
-      return listen(server, endpoint);
-    }
-    throw error;
-  }
-}
-
 export async function openControl(
   dataDir: string,
   runId: string,
@@ -210,7 +169,7 @@ export async function openControl(
   allowAgentRestart = true,
   getMetrics?: () => RunMetrics,
 ): Promise<RunControl> {
-  const endpoint = await socketPath(dataDir, runId, true);
+  const endpoint = runEndpoint(dataDir, runId, true);
   let state: ControlState = "running";
   const waiters = new Set<() => void>();
   function update(next: ControlState): void {
@@ -219,35 +178,26 @@ export async function openControl(
     if (next !== "paused") for (const wake of waiters) wake();
   }
 
-  const server = createServer({ allowHalfOpen: true }, (socket) => {
-    // A monitor going away must not terminate the workflow.
-    socket.on("error", () => socket.destroy());
-    receive(socket, (action) => {
-      if (action === "overview") {
-        socket.end(JSON.stringify({ state, metrics: getMetrics?.() }));
-        return;
-      }
-      const agentAction = parseAgentAction(action);
-      if (agentAction) {
-        if (state === "cancelling") socket.end(state);
-        else if (!controls) socket.end("unavailable");
-        else if (agentAction.action === "restart" && !allowAgentRestart) socket.end("restart-disabled");
-        else socket.end(controls.applyWithStatus(runId, agentAction.index, agentAction.action));
-        return;
-      }
+  const stopListening = await listenLocal(endpoint, limits, (action) => {
+    if (action === "overview") return JSON.stringify({ state, metrics: getMetrics?.() });
+    const agentAction = parseAgentAction(action);
+    if (agentAction) {
+      if (state === "cancelling") return state;
+      if (!controls) return "unavailable";
+      if (agentAction.action === "restart" && !allowAgentRestart) return "restart-disabled";
+      return controls.applyWithStatus(runId, agentAction.index, agentAction.action);
+    }
 
-      const cancel = action === "cancel" && state !== "cancelling";
-      if (action === "pause") update("paused");
-      else if (action === "continue") update("running");
-      else if (action === "cancel") update("cancelling");
-      else if (action !== "status") return socket.destroy();
-      socket.end(state);
-      if (cancel) onCancel();
-    });
+    const cancel = action === "cancel" && state !== "cancelling";
+    if (action === "pause") update("paused");
+    else if (action === "continue") update("running");
+    else if (action === "cancel") update("cancelling");
+    else if (action !== "status") return;
+    // Let the transport enqueue the acknowledgement before cancelling the run.
+    if (cancel) queueMicrotask(onCancel);
+    return state;
   });
-  await bind(server, endpoint);
 
-  let closing: Promise<void> | undefined;
   return {
     async waitUntilRunning(signal) {
       while (state === "paused" && !signal.aborted) {
@@ -265,8 +215,7 @@ export async function openControl(
     },
     close() {
       update("cancelling");
-      closing ??= new Promise<void>((resolve) => server.close(() => resolve()));
-      return closing;
+      return stopListening();
     },
   };
 }

@@ -104,7 +104,7 @@ Run options:
   --tui                      Watch this run in the terminal instead of opening a viewer
   --mode direct|ultra        Override the project setting for one ask. Off uses one read-only agent.
                              On uses up to 6 read-only agents by default.
-  --design                   Use Astra xhigh for design decisions in ask or implement
+  --design                   Ask the planner to consider design decisions explicitly
   --args <json|@file.json>   Arguments passed to the workflow as \`args\`
   --config <path>            Provider config file (TS/JS); auto-discovers codex-workflow.config.* in cwd / data dir
   --provider <name>          Run-level default provider from the config (per-agent: agent({provider}))

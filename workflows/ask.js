@@ -16,13 +16,13 @@ const COVERAGE_HEADROOM = 2000
 const reportLimit = count => Math.min(REPORT_LIMIT, Math.floor(48_000 / count))
 const shorten = (report, limit = REPORT_LIMIT) => report.length > limit ? handoff(report, { limit }) : report
 const text = value => typeof value === 'string' ? value.trim() : ''
-const decision = { provider: 'verify', model: 'gpt-6.3-astra' }
+const decision = { provider: 'plan', model: 'gpt-6.3-astra' }
 const investigator = { provider: 'codex', model: 'gpt-6.2-sol' }
-const worker = args.design ? decision : investigator
+const verifier = { provider: 'verify', model: 'gpt-6.2-sol' }
 
 if (args.ultra !== true) {
   phase('Answer')
-  const answer = text(await agent(request + 'Answer directly. Cite local files when relevant.', { ...worker, label: 'Answer the question' }))
+  const answer = text(await agent(request + 'Answer directly. Cite local files when relevant.', { ...investigator, label: 'Answer the question' }))
   if (!answer) throw new Error('No answer was returned. Check the agent log and resume to retry.')
   return answer
 }
@@ -148,7 +148,7 @@ async function investigateNode(node, prerequisites, limit) {
     'Perform this ' + node.kind + ' task: ' + JSON.stringify(node.question) +
     '\nGive concise findings and cite file paths and lines where possible. Identify gaps. ' +
     'For design and decision tasks, explain the rationale and tradeoffs.\n' + evidenceFrom(prerequisites),
-    { ...(node.kind === 'investigate' ? investigator : decision), label: node.id + ': ' + node.question }))
+    { ...(node.kind === 'decision' ? decision : investigator), label: node.id + ': ' + node.question }))
   return { ...node, status: report ? 'completed' : 'failed', report: await shorten(report, limit) || null }
 }
 
@@ -202,7 +202,7 @@ async function verifyBatches(findings, available) {
       'Return only a JSON object with a review string and a repair field. Use null for repair unless ' +
       'one targeted local evidence check could resolve a material gap in this batch. In that case use ' +
       '{"taskId":"existing-id","question":"a specific evidence question"} for repair.\n' +
-      evidenceFrom(batch), { ...decision, label })
+      evidenceFrom(batch), { ...verifier, label })
     const { review, repair, issue } = parseReview(result, batch)
     return { ids, review: await shorten(review, reportLimit(count)) || null, repair, issue }
   }))
@@ -241,7 +241,7 @@ async function resolveGaps(reviews, findings, available) {
     recheck = await shorten(text(await agent(request +
       'Independently check each new report against primary sources. Resolve disagreements across reviews. ' +
       'Cite sources and name any task IDs that remain disputed or unverifiable.\n' +
-      evidenceFrom({ reviews, evidence }), { ...decision, label: 'Cross-check new evidence' }))) || null
+      evidenceFrom({ reviews, evidence }), { ...verifier, label: 'Cross-check new evidence' }))) || null
   }
   if (!recheck && evidence.length) {
     issues.push('Repair evidence for ' + evidence.map(item => item.taskId).join(', ') + ' remains unverified.')
@@ -264,7 +264,7 @@ async function auditCoverage(criteria, evidence, available, gaps) {
     'plus any missed requirements as a single string (empty if none): ' +
     '{"checks":[{"supported":true,"reason":"concise evidence with citation"}],"omissions":""}. ' +
     'Use false for disputed or unsupported criteria. Keep each reason and omissions under 500 characters.\n' +
-    evidenceFrom({ criteria, ...evidence }), { ...decision, label: 'Challenge coverage across reports' })
+    evidenceFrom({ criteria, ...evidence }), { ...verifier, label: 'Challenge coverage across reports' })
   let audit
   try {
     audit = JSON.parse(text(raw))
@@ -312,7 +312,7 @@ async function answerFromPlan(nodes, criteria) {
     'contradictions across batches. Flag gaps, disagreements and unverified evidence. Repairs came after ' +
     'the initial reviews. Only a recheck can corroborate them. Do not claim to have changed anything.\n' +
     evidenceFrom({ ...evidence, criteria, coverage, gaps }),
-    { ...decision, label: 'Write the answer' }))
+    { ...investigator, label: 'Write the answer' }))
 
   const fallback = [
     'Synthesis failed. Available evidence follows.',
@@ -359,7 +359,7 @@ const reports = await parallel(questions.map((question, index) => async () => {
   const finding = await agent(request +
     'Investigate this aspect if relevant to the original task: ' + JSON.stringify(question) +
     '\nGive concise findings and cite file paths and lines where possible. Identify gaps.',
-    { ...worker, label: (index + 1) + '. ' + question })
+    { ...investigator, label: (index + 1) + '. ' + question })
   return shorten(text(finding))
 }))
 const findings = questions.map((question, i) => ({ question, report: reports[i] || null }))
@@ -371,14 +371,14 @@ const evidence = evidenceFrom(findings)
 const verification = text(await agent(request +
   'Independently check each substantive claim against the available sources. ' +
   'Identify confirmed, disputed and unverifiable claims. Cite evidence.\n' + evidence,
-  { ...decision, label: 'Cross-check the evidence' }))
+  { ...verifier, label: 'Cross-check the evidence' }))
 
 phase('Synthesize')
 const answer = text(await agent(request +
   'Answer concisely using the supported findings. Flag gaps and disagreements. ' +
   'Do not claim to have changed anything.\n' + evidence +
   '\nIndependent review: ' + JSON.stringify(verification || null),
-  { ...decision, label: 'Write the answer' }))
+  { ...investigator, label: 'Write the answer' }))
 
 const gaps = missing.map(item => 'Unanswered: ' + item.question)
 if (!verification) gaps.push('The verification step returned no review. These findings are unverified.')

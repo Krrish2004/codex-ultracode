@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,7 +31,7 @@ import { askArgs, editSave } from "../src/cli/terminal.js";
 import type { Snapshot } from "../src/cli/snapshot.js";
 
 test("mode is off by default, persists across runs and follows the working tree", async (t) => {
-  const root = await mkdtemp(path.join(tmpdir(), "mode-"));
+  const root = await mkdtemp(path.join(await realpath(tmpdir()), "mode-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const home = path.join(root, "data");
   const repo = path.join(root, "project");

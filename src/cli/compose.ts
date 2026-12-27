@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { readAgentSettings, type AgentSettings } from "../agent-settings.js";
+import { readAgentSettings, withProjectCompaction, type AgentSettings } from "../agent-settings.js";
 import { atomicWriteFile } from "../atomic-file.js";
 import { WorkflowInputError } from "../errors.js";
 import { parseWorkflowScript } from "../parser.js";
@@ -20,7 +20,7 @@ const MAX_ATTEMPTS = 3;
 
 const COMPOSE = `export const meta = { name: 'compose', description: 'Write a workflow script for one task.' }
 return await agent(args.prompt, {
-  provider: 'verify', label: 'Write workflow', context: args.guide,
+  provider: args.provider, label: 'Write workflow', context: args.guide,
   schema: { type: 'object', required: ['script'], additionalProperties: false, properties: { script: { type: 'string' } } },
 })`;
 
@@ -34,9 +34,11 @@ export function validateDraft(script: string) {
 /** Asks one agent for a script and returns it only once it parses and passes the strict check. */
 export async function composeScript(
   task: string, runner: WorkflowAgentRunner | WorkflowRunnerResolver, cwd: string, signal?: AbortSignal, settings?: AgentSettings,
+  provider: "codex" | "verify" = "codex",
 ): Promise<{ script: string; name: string; usage: string }> {
   const guide = await readFile(guidePath, "utf8");
-  const agentSettings = settings ?? await readAgentSettings(cwd);
+  const saved = await readAgentSettings(cwd);
+  const agentSettings = withProjectCompaction(saved, settings);
   const request = "Write one workflow script for the task below, following the guide in the shared context. Look at the project " +
     "first when that helps you choose what to split up. The script runs in strict mode with read-only agents. Do not set " +
     "provider or model. Adapt the check recipes to this task, or use a patterns helper when it fits as is. " +
@@ -47,7 +49,7 @@ export async function composeScript(
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     const run = await runWorkflow<{ script: string } | null>(COMPOSE, {
       agentSettings,
-      args: { guide, prompt: request + problem }, runner, cwd, ...(signal ? { signal } : {}),
+      args: { guide, prompt: request + problem, provider }, runner, cwd, ...(signal ? { signal } : {}),
     });
     usage = addUsage(usage, run.usage);
     const script = run.result?.script;
@@ -97,7 +99,10 @@ export async function composeCommand(task: string, flags: RunFlags & { run?: boo
   let file: string;
   let approved = false;
   try {
-    const { script, name, usage } = await composeScript(request.task, await readOnlyRunner(cwd, flags), cwd, abort.signal, flags.agentSettings);
+    // Custom configs retain their established composition provider and its permissions.
+    const provider = flags.config && path.resolve(flags.config) !== readOnlyConfig ? "verify" : "codex";
+    const runner = await readOnlyRunner(cwd, flags);
+    const { script, name, usage } = await composeScript(request.task, runner, cwd, abort.signal, flags.agentSettings, provider);
     const hash = createHash("sha256").update(script).digest("hex").slice(0, 12);
     file = path.join(workflowDataDir(), "scripts", `${name.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 60)}-${hash}.js`);
     await atomicWriteFile(file, script);

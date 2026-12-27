@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { consumeKeywordSuppression, hasUltracodeKeyword, ProjectMode } from "../src/cli/ultracode.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdir, mkdtemp, rm, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -13,7 +13,7 @@ const exec = promisify(execFile);
 const cli = path.resolve("dist/cli.js");
 
 test("the same question has one agent in direct mode and verified fan-out with Ultracode", async (t) => {
-  const cwd = await mkdtemp(path.join(tmpdir(), "ultra-smoke-"));
+  const cwd = await mkdtemp(path.join(await realpath(tmpdir()), "ultra-smoke-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const invoke = async (...args: string[]) =>
     (
@@ -29,6 +29,9 @@ test("the same question has one agent in direct mode and verified fan-out with U
   assert.equal(await invoke("ultracode", "status", "--short"), "OFF");
   const direct = JSON.parse(await invoke("ask", "--json", "--", "Describe the tests"));
   assert.equal(direct.stats.agentCount, 1);
+  const directRecord = JSON.parse(await readFile(path.join(cwd, "runs", direct.runId + ".json"), "utf8"));
+  assert.equal(directRecord.agentCalls[0].model, "gpt-6.2-sol");
+  assert.equal(directRecord.agentCalls[0].effort, "medium");
   assert.equal(await invoke("ultracode", "toggle", "--short"), "ON");
   const task = "Check how the suite is organized";
   const run = JSON.parse(await invoke("ask", "--json", "--", task));
@@ -42,14 +45,16 @@ test("the same question has one agent in direct mode and verified fan-out with U
   assert.equal(record.fakeAgent, true);
   assert.deepEqual(
     record.agentCalls.map((a: { model: string }) => a.model),
-    ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.3-astra"],
+    ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.2-sol"],
   );
+  assert.ok(record.agentCalls.every((a: { effort: string }) => a.effort === "medium"));
   const design = JSON.parse(
     await invoke("ask", "--json", "--mode", "direct", "--design", "--", "Choose a design"),
   );
   const designRecord = JSON.parse(await readFile(path.join(cwd, "runs", design.runId + ".json"), "utf8"));
   assert.equal(designRecord.agentCount, 1);
-  assert.equal(designRecord.agentCalls[0].model, "gpt-6.3-astra");
+  assert.equal(designRecord.agentCalls[0].model, "gpt-6.2-sol");
+  assert.equal(designRecord.agentCalls[0].effort, "medium");
   assert.equal(await invoke("ultracode", "status", "--short"), "ON");
   await assert.rejects(invoke("resume", run.runId, "--cwd", tmpdir(), "--json"), /another project/);
   assert.equal(await invoke("ultracode", "off", "--short"), "OFF");
@@ -61,7 +66,7 @@ test("the same question has one agent in direct mode and verified fan-out with U
 });
 
 test("launcher scope, keyword routing and advisory size stay independent", async (t) => {
-  const cwd = await mkdtemp(path.join(tmpdir(), "ultra-settings-"));
+  const cwd = await mkdtemp(path.join(await realpath(tmpdir()), "ultra-settings-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   await writeFile(path.join(cwd, "project"), cwd);
   const invoke = async (session: boolean, ...args: string[]) => JSON.parse((await exec(process.execPath, [cli, "--json", ...args], {
@@ -86,7 +91,7 @@ test("launcher scope, keyword routing and advisory size stay independent", async
 });
 
 test("short progress shows live control metrics for the current project", { skip: process.platform === "win32" }, async (t) => {
-  const home = await mkdtemp(path.join(tmpdir(), "ultra-meter-"));
+  const home = await mkdtemp(path.join(await realpath(tmpdir()), "ultra-meter-"));
   t.after(() => rm(home, { recursive: true, force: true }));
   const runs = path.join(home, "runs");
   const cwd = path.join(home, "project");
@@ -120,7 +125,7 @@ test("short progress shows live control metrics for the current project", { skip
 });
 
 test("session toggles follow the chat across /new within a launcher", async t => {
-  const cwd = await mkdtemp(path.join(tmpdir(), "ultra-threads-"));
+  const cwd = await mkdtemp(path.join(await realpath(tmpdir()), "ultra-threads-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   await writeFile(path.join(cwd, "project"), cwd);
   const mode = async (id: string, ...args: string[]) => JSON.parse((await exec(process.execPath,
@@ -146,7 +151,7 @@ test("one-turn requests skip code examples and descriptive or negative workflow 
 });
 
 test("composer suppression is consumed only by the matching chat and submitted prompt", async (t) => {
-  const runtime = await mkdtemp(path.join(tmpdir(), "ultra-suppression-"));
+  const runtime = await mkdtemp(path.join(await realpath(tmpdir()), "ultra-suppression-"));
   t.after(() => rm(runtime, { recursive: true, force: true }));
   const previous = process.env;
   process.env = { ...previous, CODEX_ULTRA_RUNTIME: runtime, CODEX_THREAD_ID: "first" };

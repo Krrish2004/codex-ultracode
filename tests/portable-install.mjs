@@ -24,7 +24,7 @@ const config = join(dir, "config dir");
 const file = join(config, "config.toml");
 const app = join(home, ".local/share/codex-dynamic-workflows");
 const cli = join(home, ".local/bin/codex-workflow" + (process.platform === "win32" ? ".cmd" : ""));
-const env = { ...process.env, HOME: home, USERPROFILE: home, CODEX_HOME: config, CODEX_WORKFLOW_HOME: join(dir, "data") };
+const env = { ...process.env, HOME: home, CODEX_ULTRA_TEST_HOME: home, CODEX_ULTRA_DEVELOPMENT:"1", USERPROFILE: home, CODEX_HOME: config, CODEX_WORKFLOW_HOME: join(dir, "data") };
 const pkg = JSON.parse(readFileSync("package.json"));
 const tar = join(dir, pkg.name + "-" + pkg.version + ".tgz");
 const original = 'model = "test"\n';
@@ -54,12 +54,26 @@ try {
   }
   const command = JSON.parse(installed.match(/^command = (.+?) #/m)[1]);
   const args = JSON.parse(installed.match(/^args = (.+?) #/m)[1]);
+  const input = [
+    {jsonrpc:"2.0",id:1,method:"initialize",params:{protocolVersion:"2025-06-18",capabilities:{},clientInfo:{name:"integration",version:"1"}}},
+    {jsonrpc:"2.0",method:"notifications/initialized"},
+    {jsonrpc:"2.0",id:2,method:"tools/list",params:{}}
+  ].map(x=>JSON.stringify(x)).join("\n")+"\n";
+  const mcp = spawnSync(command,args,{cwd:dir,env,input,encoding:"utf8",timeout:15000});
+  assert.equal(mcp.status,0,mcp.stderr);
+  const replies = mcp.stdout.trim().split("\n").map(line=>JSON.parse(line));
+  assert.ok(replies.find(x=>x.id===2)?.result.tools.some(tool=>tool.name==="ask"),mcp.stdout);
   assert.equal(args.pop(), "mcp");
   const check = spawnSync(command, [...args, "demo", "--json"], { cwd: dir, env, encoding: "utf8" });
   assert.equal(check.status, 0, check.stderr);
   assert.equal(JSON.parse(check.stdout).stats.agentCount, 5);
   invoke("setup");
   assert.equal(read(file), installed);
+  invoke("rollback");
+  assert.equal(read(file),installed);
+  const threshold=spawnSync(command,[...args,"agents","compact"],{cwd:dir,env,encoding:"utf8"});
+  assert.equal(threshold.stdout.trim(),"400000");
+  if (process.platform!=="win32") assert.equal(read(join(home,".zshrc")).split("# >>> Codex Ultracode >>>").length,2);
   const conflict = original + '[mcp_servers.codex-workflow]\ncommand = "another-server"\n';
   writeFileSync(file, conflict);
   invoke("setup", true);

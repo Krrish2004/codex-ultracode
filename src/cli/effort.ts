@@ -101,7 +101,7 @@ export class EffortPanel {
     this.stops = effort && !levels.includes(effort)
       ? effort === "minimal" ? [effort, ...levels] : [...levels, effort]
       : levels;
-    this.selection = picker ? picker.levels.findIndex(l => l.id === picker.current) : this.stops.indexOf(effort ?? "high");
+    this.selection = picker ? picker.levels.findIndex(l => l.id === picker.current) : this.stops.indexOf(effort ?? "medium");
   }
 
   static async open(cwd: string, page: Page): Promise<EffortPanel> {

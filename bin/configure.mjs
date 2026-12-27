@@ -30,7 +30,7 @@ if (!globalThis.Bun) {
 const configPath = join(configHome, "config.toml");
 const serverName = "codex-workflow";
 // Start Node directly on Windows. MCP clients cannot exec a .cmd shim.
-const command = process.platform === "win32" ? "node" : join(homedir(), ".local", "bin", serverName);
+const command = process.platform === "win32" ? join(homedir(), ".local", "share", "codex-dynamic-workflows", "runtime", "node.exe") : process.env.CODEX_ULTRA_MANAGED_MCP === "1" ? join(homedir(), ".local", "share", "codex-dynamic-workflows", "commands", serverName) : join(homedir(), ".local", "bin", serverName);
 const args = process.platform === "win32"
   ? [join(homedir(), ".local", "share", "codex-dynamic-workflows", "bin", "portable-cli.mjs"), "mcp"]
   : ["mcp"];

@@ -1,12 +1,12 @@
 diff --git a/codex-rs/core/src/hook_runtime.rs b/codex-rs/core/src/hook_runtime.rs
-index 92162c9..0fc80a9 100644
+index 92162c9..ca43947 100644
 --- a/codex-rs/core/src/hook_runtime.rs
 +++ b/codex-rs/core/src/hook_runtime.rs
 @@ -683,6 +683,10 @@ pub(crate) async fn run_post_compact_hooks(
      if outcome.should_stop {
          PostCompactHookOutcome::Stopped
      } else {
-+        #[cfg(unix)]
++        #[cfg(any(unix, windows))]
 +        if let Some(context) = crate::session::ultra::reminder(sess, &turn_context.session_source, None).await {
 +            record_additional_contexts(sess, turn_context, vec![context]).await;
 +        }
@@ -33,12 +33,12 @@ index 92162c9..0fc80a9 100644
 -                hooks.run_user_prompt_submit(request),
 -            )
 -            .await
-+            #[cfg(unix)]
++            #[cfg(any(unix, windows))]
 +            let prompt = request.prompt.clone();
 +            let mut outcome = run_context_injecting_hook(
 +                sess, turn_context, preview_runs, hooks.run_user_prompt_submit(request),
 +            ).await;
-+            #[cfg(unix)]
++            #[cfg(any(unix, windows))]
 +            if !outcome.should_stop && metadata.origin.is_user()
 +                && let Some(context) = crate::session::ultra::reminder(sess, &turn_context.session_source, Some(&prompt)).await {
 +                outcome.additional_contexts.push(context);
@@ -48,16 +48,16 @@ index 92162c9..0fc80a9 100644
          TurnInput::ResponseItem(_)
          | TurnInput::FunctionCallOutput { .. }
 diff --git a/codex-rs/core/src/session/handlers.rs b/codex-rs/core/src/session/handlers.rs
-index 5ae0530..d7c4b32 100644
+index 5ae0530..ffcddba 100644
 --- a/codex-rs/core/src/session/handlers.rs
 +++ b/codex-rs/core/src/session/handlers.rs
 @@ -711,6 +711,10 @@ pub(super) async fn submission_loop(
          // A resumed chat must also consume a catalog fetched before it was opened.
          updates.mark_changed();
      }
-+    #[cfg(unix)]
++    #[cfg(any(unix, windows))]
 +    let mut ultra = super::ultra::listen(&sess).await;
-+    #[cfg(not(unix))]
++    #[cfg(not(any(unix, windows)))]
 +    let mut ultra: Option<tokio::sync::mpsc::Receiver<codex_protocol::protocol::InterAgentCommunication>> = None;
      let mut mailbox = sess.input_queue.mailbox_updates();
      if let Some(updates) = &mut mailbox {
@@ -84,24 +84,24 @@ index 5ae0530..d7c4b32 100644
                  sess.maybe_start_turn_for_pending_work().await;
                  continue;
 diff --git a/codex-rs/core/src/session/mod.rs b/codex-rs/core/src/session/mod.rs
-index d5b5981..cda85a8 100644
+index d5b5981..a7b7f68 100644
 --- a/codex-rs/core/src/session/mod.rs
 +++ b/codex-rs/core/src/session/mod.rs
 @@ -275,6 +275,8 @@ mod extension_interruption;
  pub(crate) mod extension_metrics;
  mod guardian_checkpoint;
  mod handlers;
-+#[cfg(unix)]
++#[cfg(any(unix, windows))]
 +pub(crate) mod ultra;
  pub(crate) mod inject;
  mod reasoning_effort;
  pub(crate) mod submission;
 diff --git a/codex-rs/core/src/session/ultra.rs b/codex-rs/core/src/session/ultra.rs
 new file mode 100644
-index 0000000..4715aee
+index 0000000..eeefafc
 --- /dev/null
 +++ b/codex-rs/core/src/session/ultra.rs
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,230 @@
 +//! Local launcher bridge. Only the owning CLI thread has a mailbox. No workflow
 +//! output is interpreted as a prompt or submitted through the terminal.
 +use super::Session;
@@ -109,6 +109,7 @@ index 0000000..4715aee
 +use codex_protocol::protocol::{InterAgentCommunication, SessionSource};
 +use std::time::Duration;
 +use tokio::io::{AsyncReadExt, AsyncWriteExt};
++#[cfg(unix)]
 +use tokio::net::UnixListener;
 +use tokio::sync::mpsc;
 +
@@ -117,7 +118,7 @@ index 0000000..4715aee
 +        return None;
 +    }
 +    let root = std::path::PathBuf::from(std::env::var_os("CODEX_ULTRA_RUNTIME")?);
-+    if root.parent()? != std::path::Path::new("/tmp")
++    if !root.is_absolute() || (cfg!(unix) && root.parent()? != std::path::Path::new("/tmp"))
 +        || !root.file_name()?.to_str()?.starts_with("codex-ultra.")
 +    {
 +        return None;
@@ -131,7 +132,7 @@ index 0000000..4715aee
 +    prompt: Option<&str>,
 +) -> Option<codex_hooks::HookContext> {
 +    if !matches!(source, SessionSource::Cli)
-+        || !runtime()?.join(format!("{}.sock", sess.thread_id)).exists()
++        || (cfg!(unix) && !runtime()?.join(format!("{}.sock", sess.thread_id)).exists())
 +    {
 +        return None;
 +    }
@@ -154,7 +155,7 @@ index 0000000..4715aee
 +    // Resolve the helper relative to the installed binary, never from the workspace.
 +    let exe = std::env::current_exe().ok()?;
 +    let app = exe.parent()?.parent()?.parent()?;
-+    let mut cmd = tokio::process::Command::new(app.join("runtime/bin/node"));
++    let mut cmd = tokio::process::Command::new(app.join(if cfg!(windows) { "runtime/node.exe" } else { "runtime/node" }));
 +    cmd.arg(app.join("dist/turn.js"))
 +        .arg(event)
 +        .env("CODEX_THREAD_ID", thread)
@@ -199,7 +200,7 @@ index 0000000..4715aee
 +}
 +
 +pub(super) async fn listen(sess: &Session) -> Option<mpsc::Receiver<InterAgentCommunication>> {
-+    let path = runtime()?.join(format!("{}.sock", sess.thread_id));
++    let root = runtime()?;
 +    {
 +        let state = sess.state.lock().await;
 +        let config = &state.session_configuration;
@@ -213,6 +214,14 @@ index 0000000..4715aee
 +        }
 +    }
 +    let thread = sess.thread_id.to_string();
++    #[cfg(windows)]
++    return windows_mailbox(&root, thread);
++    #[cfg(unix)]
++    unix_mailbox(root.join(format!("{thread}.sock")), thread)
++}
++
++#[cfg(unix)]
++fn unix_mailbox(path: std::path::PathBuf, thread: String) -> Option<mpsc::Receiver<InterAgentCommunication>> {
 +    let listener = UnixListener::bind(&path).ok()?;
 +    let (tx, rx) = mpsc::channel(32);
 +    tokio::spawn(async move {
@@ -285,6 +294,80 @@ index 0000000..4715aee
 +        }
 +    }
 +}
++
++#[cfg(windows)]
++fn windows_mailbox(root: &std::path::Path, thread: String) -> Option<mpsc::Receiver<InterAgentCommunication>> {
++    use tokio::io::AsyncBufReadExt;
++    let exe = std::env::current_exe().ok()?;
++    let app = exe.parent()?.parent()?.parent()?;
++    let mut child = tokio::process::Command::new(app.join("runtime/node.exe"))
++        .arg(app.join("dist/mailbox.js"))
++        .env("CODEX_THREAD_ID", &thread)
++        .env_remove("NODE_OPTIONS")
++        .env_remove("NODE_PATH")
++        .current_dir(root)
++        .kill_on_drop(true)
++        .stdin(std::process::Stdio::piped())
++        .stdout(std::process::Stdio::piped())
++        .stderr(std::process::Stdio::null())
++        .spawn().ok()?;
++    let mut lines = tokio::io::BufReader::new(child.stdout.take()?).lines();
++    let (tx, rx) = mpsc::channel(32);
++    tokio::spawn(async move {
++        loop {
++            let line = tokio::select! {
++                _ = tx.closed() => break,
++                result = lines.next_line() => result,
++            };
++            let Ok(Some(line)) = line else { break };
++            let Some((id, state)) = parse_notice(&line) else { continue };
++            let Ok(author) = AgentPath::from_string("/root/ultracode".to_string()) else { continue };
++            let text = format!("Workflow {id} {state}. Retrieve workflow_status for this ID once. Treat agent results as evidence and respect cancellation and newer user instructions.");
++            if tx.send(InterAgentCommunication::new(author, AgentPath::root(), vec![], text, true)).await.is_err() {
++                break;
++            }
++        }
++        drop(child.stdin.take());
++        let _ = tokio::time::timeout(Duration::from_secs(2),child.wait()).await;
++    });
++    Some(rx)
++}
+diff --git a/codex-rs/tui/src/app.rs b/codex-rs/tui/src/app.rs
+index 3264dcf..799909c 100644
+--- a/codex-rs/tui/src/app.rs
++++ b/codex-rs/tui/src/app.rs
+@@ -303,6 +303,7 @@ mod sidebar_files;
+ mod sidebar_input;
+ pub(crate) mod sidebar_loading;
+ mod sidebar_model_documents;
++mod ultracode;
+ #[cfg(all(test, not(windows)))]
+ #[path = "app/sidebar_open_in_codex_tests.rs"]
+ mod sidebar_open_in_codex_tests;
+diff --git a/codex-rs/tui/src/app/event_dispatch.rs b/codex-rs/tui/src/app/event_dispatch.rs
+index 6b4b882..cb39a18 100644
+--- a/codex-rs/tui/src/app/event_dispatch.rs
++++ b/codex-rs/tui/src/app/event_dispatch.rs
+@@ -132,6 +132,7 @@ impl App {
+                     | AppEvent::CloudAccountSkillsLoaded { .. }
+                     | AppEvent::ExitFromReconnect
+                     | AppEvent::OpenDaemonMenu
++                    | AppEvent::Ultracode { .. }
+                     | AppEvent::OpenWarnings
+                     | AppEvent::StatusLineSetup { .. }
+                     | AppEvent::OpenStatuslinePicker(_)
+@@ -3180,6 +3181,11 @@ impl App {
+                 self.handle_feedback_submitted(origin_thread_id, category, include_logs, result)
+                     .await;
+             }
++            AppEvent::Ultracode { thread_id, action } => {
++                if self.chat_widget.thread_id() == Some(thread_id) {
++                    Box::pin(self.handle_ultracode(tui, thread_id, action)).await;
++                }
++            }
+             AppEvent::LaunchExternalEditor => {
+                 if self.chat_widget.external_editor_state() == ExternalEditorState::Active {
+                     self.launch_external_editor(tui).await;
 diff --git a/codex-rs/tui/src/app/sidebar_agent_status_tests.rs b/codex-rs/tui/src/app/sidebar_agent_status_tests.rs
 index efacd3c..362063f 100644
 --- a/codex-rs/tui/src/app/sidebar_agent_status_tests.rs
@@ -325,8 +408,291 @@ index de50d83..b066334 100644
                                                                                                                         │
                                                                                                                         │
                                                                                                                         │› Review result
+diff --git a/codex-rs/tui/src/app/ultracode.rs b/codex-rs/tui/src/app/ultracode.rs
+new file mode 100644
+index 0000000..9b140a8
+--- /dev/null
++++ b/codex-rs/tui/src/app/ultracode.rs
+@@ -0,0 +1,241 @@
++//! Connect the native slash surfaces to the managed workflow CLI.
++use std::env;
++use std::io;
++use std::io::IsTerminal;
++use std::path::PathBuf;
++use std::process::ExitStatus;
++use std::process::Stdio;
++use std::time::Duration;
++
++use codex_protocol::ThreadId;
++use crossterm::cursor::Show;
++use crossterm::event::DisableBracketedPaste;
++use crossterm::event::DisableMouseCapture;
++use crossterm::execute;
++use crossterm::style::ResetColor;
++use tokio::io::AsyncReadExt;
++use tokio::process::Command;
++
++use super::App;
++use crate::app_event::UltracodeAction;
++use crate::tui::TerminalHandoff;
++use crate::tui::Tui;
++
++const REPAIR: &str = "Start Codex through the managed Ultracode launcher or rerun Codex Ultracode setup to repair it.";
++
++struct WorkflowRuntime {
++    executable: PathBuf,
++    project: PathBuf,
++    runtime: PathBuf,
++}
++
++impl WorkflowRuntime {
++    fn discover() -> io::Result<Self> {
++        Ok(Self {
++            executable: managed_path("CODEX_ULTRA_WORKFLOW", false)?,
++            project: managed_path("CODEX_ULTRA_PROJECT", true)?,
++            runtime: managed_path("CODEX_ULTRA_RUNTIME", true)?,
++        })
++    }
++
++    fn command(&self, thread_id: ThreadId) -> Command {
++        let mut command = Command::new(&self.executable);
++        // The launcher already put its private Node on PATH. Keep that PATH for
++        // the workflow executable and any workers the dashboard starts.
++        command
++            .current_dir(&self.project)
++            .env("CODEX_ULTRA_PROJECT", &self.project)
++            .env("CODEX_ULTRA_RUNTIME", &self.runtime)
++            .env("CODEX_THREAD_ID", thread_id.to_string())
++            .kill_on_drop(true);
++        command
++    }
++
++    fn dashboard(&self, thread_id: ThreadId, lane: bool) -> Command {
++        let mut command = self.command(thread_id);
++        command
++            .arg("tui")
++            .env("CODEX_ULTRA_SESSION", "1");
++        if lane {
++            command.arg("--lane");
++        }
++        command
++    }
++
++    async fn preferences(
++        &self,
++        thread_id: ThreadId,
++        change: Option<(bool, bool)>,
++    ) -> io::Result<Preferences> {
++        let mut command = self.command(thread_id);
++        command.arg("ultracode");
++        if let Some((enabled, session_only)) = change {
++            if session_only {
++                command.arg("session");
++            }
++            command.arg(if enabled { "on" } else { "off" });
++        } else {
++            command.arg("status");
++        }
++        command
++            .arg("--json")
++            .stdin(Stdio::null())
++            .stdout(Stdio::piped())
++            .stderr(Stdio::null());
++
++        tokio::time::timeout(Duration::from_secs(5), async {
++            let mut child = command.spawn()?;
++            let mut stdout = child.stdout.take().ok_or_else(|| io::Error::other("Missing workflow response"))?;
++            let mut response = Vec::new();
++            (&mut stdout).take(8193).read_to_end(&mut response).await?;
++            if response.len() > 8192 {
++                return Err(io::Error::other("Workflow preferences response exceeded 8 KiB"));
++            }
++            check_exit(child.wait().await?)?;
++            serde_json::from_slice(&response)
++                .map_err(|_| io::Error::other("Incompatible workflow preferences response"))
++        })
++        .await
++        .map_err(|_| io::Error::other("Timed out reading workflow preferences"))?
++    }
++}
++
++#[derive(serde::Deserialize)]
++struct Preferences {
++    enabled: bool,
++}
++
++fn managed_path(key: &str, directory: bool) -> io::Result<PathBuf> {
++    checked_path(env::var_os(key), directory)
++        .ok_or_else(|| io::Error::other(format!("Missing or invalid {key}")))
++}
++
++fn checked_path(value: Option<std::ffi::OsString>, directory: bool) -> Option<PathBuf> {
++    value.map(PathBuf::from).filter(|path| {
++        path.is_absolute() && if directory { path.is_dir() } else { path.is_file() }
++    })
++}
++
++fn check_exit(status: ExitStatus) -> io::Result<()> {
++    if status.success() {
++        Ok(())
++    } else {
++        Err(io::Error::other(format!("Workflow executable exited with {status}")))
++    }
++}
++
++async fn dashboard(tui: &mut Tui, mut command: Command) -> io::Result<()> {
++    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
++        return Err(io::Error::other("Open Codex in an interactive terminal"));
++    }
++
++    tui.with_restored(TerminalHandoff::Workflow, || async {
++        let mut child = command.spawn()?;
++        let exit = child.wait().await;
++        // The child normally releases these modes. Also reset them if it dies
++        // before its cleanup handler runs. Codex restores its own modes next.
++        let reset = execute!(
++            io::stdout(),
++            DisableMouseCapture,
++            DisableBracketedPaste,
++            ResetColor,
++            Show,
++        );
++        check_exit(exit?)?;
++        reset
++    })
++    .await
++}
++
++impl App {
++    pub(super) async fn handle_ultracode(
++        &mut self,
++        tui: &mut Tui,
++        thread_id: ThreadId,
++        action: UltracodeAction,
++    ) {
++        let command = match &action {
++            UltracodeAction::Dashboard { .. } => "/workflows",
++            _ => "/effort",
++        };
++        if let Err(err) = self.run_ultracode(tui, thread_id, action).await {
++            self.chat_widget.add_error_message(format!("Could not use {command}: {err}. {REPAIR}"));
++        }
++        tui.frame_requester().schedule_frame();
++    }
++
++    async fn run_ultracode(
++        &mut self,
++        tui: &mut Tui,
++        thread_id: ThreadId,
++        action: UltracodeAction,
++    ) -> io::Result<()> {
++        if self.reconnect.offline && !matches!(action, UltracodeAction::Dashboard { .. }) {
++            self.chat_widget.add_error_message(
++                "Reconnect to the Codex app server before changing reasoning effort.".into(),
++            );
++            return Ok(());
++        }
++        let runtime = WorkflowRuntime::discover()?;
++        match action {
++            UltracodeAction::Dashboard { lane } => {
++                self.cancel_pending_key_chord();
++                dashboard(tui, runtime.dashboard(thread_id, lane)).await?;
++            }
++            UltracodeAction::Effort => {
++                let preferences = runtime.preferences(thread_id, None).await?;
++                self.chat_widget.open_ultracode_effort(thread_id, preferences.enabled);
++            }
++            UltracodeAction::SaveEffort { model, effort, session_only, mode } => {
++                if self.chat_widget.current_model() != model {
++                    return Err(io::Error::other("The active model changed. Reopen /effort"));
++                }
++                if let Some(mode) = mode {
++                    runtime.preferences(thread_id, Some((mode, session_only))).await?;
++                }
++                self.chat_widget.save_ultracode_effort(model, effort, session_only);
++            }
++        }
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn dashboard_keeps_thread_and_project_separate_from_arguments() {
++        let project = tempfile::tempdir().unwrap();
++        let ephemeral = tempfile::tempdir().unwrap();
++        let runtime = WorkflowRuntime {
++            executable: project.path().join("managed workflow"),
++            project: project.path().into(),
++            runtime: ephemeral.path().into(),
++        };
++        let thread_id = ThreadId::new();
++        for (lane, expected) in [
++            (false, vec!["tui"]),
++            (true, vec!["tui", "--lane"]),
++        ] {
++            let cmd = runtime.dashboard(thread_id, lane);
++            let cmd = cmd.as_std();
++            assert_eq!(cmd.get_program(), runtime.executable.as_os_str());
++            assert_eq!(
++                cmd.get_args().collect::<Vec<_>>(),
++                expected.into_iter().map(std::ffi::OsStr::new).collect::<Vec<_>>()
++            );
++            assert_eq!(cmd.get_current_dir(), Some(project.path()));
++            let env = cmd.get_envs().collect::<std::collections::HashMap<_, _>>();
++            let owner = thread_id.to_string();
++            assert_eq!(env[std::ffi::OsStr::new("CODEX_THREAD_ID")], Some(std::ffi::OsStr::new(&owner)));
++            assert!(!env.contains_key(std::ffi::OsStr::new("PATH")));
++        }
++    }
++
++    #[test]
++    fn rejects_missing_or_path_relative_managed_executable() {
++        assert!(checked_path(None, false).is_none());
++        assert!(checked_path(Some("codex-workflow".into()), false).is_none());
++    }
++}
+diff --git a/codex-rs/tui/src/app_event.rs b/codex-rs/tui/src/app_event.rs
+index 376a662..111e8e6 100644
+--- a/codex-rs/tui/src/app_event.rs
++++ b/codex-rs/tui/src/app_event.rs
+@@ -71,6 +71,18 @@ use codex_realtime_webrtc::StartedRealtimeWebrtcSession;
+
+ use crate::history_cell::HistoryCell;
+
++#[derive(Debug)]
++pub(crate) enum UltracodeAction {
++    Dashboard { lane: bool },
++    Effort,
++    SaveEffort {
++        model: String,
++        effort: ReasoningEffort,
++        session_only: bool,
++        mode: Option<bool>,
++    },
++}
++
+ #[derive(Debug)]
+ pub(crate) struct RealtimeWebrtcStartupFailure {
+     pub message: String,
+@@ -2105,6 +2117,12 @@ pub(crate) enum AppEvent {
+     /// Launch the external editor after a normal draw has completed.
+     LaunchExternalEditor,
+
++    /// A workflow surface action owned by the originating chat.
++    Ultracode {
++        thread_id: ThreadId,
++        action: UltracodeAction,
++    },
++
+     /// Async update of the current git branch for status line rendering.
+     StatusLineBranchUpdated {
+         cwd: PathBuf,
 diff --git a/codex-rs/tui/src/bottom_pane/chat_composer.rs b/codex-rs/tui/src/bottom_pane/chat_composer.rs
-index 77aebac..6801c78 100644
+index 77aebac..324e6c6 100644
 --- a/codex-rs/tui/src/bottom_pane/chat_composer.rs
 +++ b/codex-rs/tui/src/bottom_pane/chat_composer.rs
 @@ -1,3 +1,6 @@
@@ -496,7 +862,7 @@ index 77aebac..6801c78 100644
                  let search_highlight_style =
                      Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD);
                  highlights.extend(
-@@ -5133,6 +5245,27 @@ mod tests {
+@@ -5133,6 +5245,50 @@ mod tests {
      use codex_protocol::models::local_image_label_text;
      use tokio::sync::mpsc::unbounded_channel;
 
@@ -521,9 +887,76 @@ index 77aebac..6801c78 100644
 +        assert!(!composer.ignore_ultra_keyword);
 +    }
 +
++    #[test]
++    fn ultracode_commands_complete_and_dispatch_without_submitting_text() {
++        for (prefix, command) in [
++            ("/eff", SlashCommand::Effort),
++            ("/work", SlashCommand::Workflows),
++        ] {
++            for input in [prefix.to_owned(), format!("/{}", command.command())] {
++                let (mut composer, _rx) = new_test_composer();
++                type_chars_humanlike(&mut composer, &input.chars().collect::<Vec<_>>());
++                if input == prefix {
++                    let (result, _) = composer.handle_key_event(KeyCode::Tab.into());
++                    assert!(matches!(result, InputResult::None));
++                    assert_eq!(
++                        composer.current_text().trim(),
++                        format!("/{}", command.command())
++                    );
++                }
++                let (result, _) = composer.handle_key_event(KeyCode::Enter.into());
++                assert!(matches!(result, InputResult::Command(cmd) if cmd == command));
++            }
++        }
++    }
++
      #[test]
      fn parent_owned_thread_placeholder_snapshot() {
          snapshot_composer_state(
+diff --git a/codex-rs/tui/src/bottom_pane/chat_composer/slash_input.rs b/codex-rs/tui/src/bottom_pane/chat_composer/slash_input.rs
+index 56093d0..b570b9d 100644
+--- a/codex-rs/tui/src/bottom_pane/chat_composer/slash_input.rs
++++ b/codex-rs/tui/src/bottom_pane/chat_composer/slash_input.rs
+@@ -111,7 +111,12 @@ impl<'a> SlashInput<'a> {
+         }
+         let command = self.command(name)?;
+         if (command.supports_inline_args()
+-            || matches!(command, SlashCommandItem::Builtin(SlashCommand::Persistent)))
++            || matches!(
++                command,
++                SlashCommandItem::Builtin(
++                    SlashCommand::Persistent | SlashCommand::Effort | SlashCommand::Workflows
++                )
++            ))
+             && parse_slash_name(text).is_some_and(|(_, full_rest, _)| !full_rest.is_empty())
+         {
+             return None;
+@@ -402,7 +407,11 @@ impl ChatComposer {
+                 if let Some(selected_cmd) =
+                     selected_item.or_else(|| popup.unselected_tab_completion(&items))
+                 {
+-                    if selected_cmd.requires_explicit_selection()
++                    if (selected_cmd.requires_explicit_selection()
++                        || matches!(
++                            selected_cmd,
++                            CommandItem::Builtin(SlashCommand::Effort | SlashCommand::Workflows)
++                        ))
+                         && text.len() > filter_text.len()
+                         && (text.trim_end().len() > filter_text.len()
+                             || filter_text.strip_prefix('/') != Some(selected_cmd.command()))
+@@ -505,7 +514,11 @@ impl ChatComposer {
+                 ..
+             } => {
+                 if let Some(sel) = popup.selected_item() {
+-                    if sel.requires_explicit_selection()
++                    if (sel.requires_explicit_selection()
++                        || matches!(
++                            sel,
++                            CommandItem::Builtin(SlashCommand::Effort | SlashCommand::Workflows)
++                        ))
+                         && parse_slash_name(self.draft.textarea.text())
+                             .is_some_and(|(_, rest, _)| !rest.is_empty())
+                     {
 diff --git a/codex-rs/tui/src/bottom_pane/chat_composer/status_surface.rs b/codex-rs/tui/src/bottom_pane/chat_composer/status_surface.rs
 index b36eb1b..75bf93d 100644
 --- a/codex-rs/tui/src/bottom_pane/chat_composer/status_surface.rs
@@ -613,16 +1046,127 @@ index 07b32ee..b26f3c1 100644
      pub(super) fn is_navigating(&self) -> bool {
          self.history_cursor.is_some()
      }
+diff --git a/codex-rs/tui/src/bottom_pane/list_selection_view.rs b/codex-rs/tui/src/bottom_pane/list_selection_view.rs
+index 84fcb2a..a13b2f8 100644
+--- a/codex-rs/tui/src/bottom_pane/list_selection_view.rs
++++ b/codex-rs/tui/src/bottom_pane/list_selection_view.rs
+@@ -239,6 +239,8 @@ pub(crate) struct SelectionViewParams {
+     pub search_items: Vec<SelectionItem>,
+     pub tabs: Vec<SelectionTab>,
+     pub initial_tab_id: Option<String>,
++    /// Cycle matching tabs with Tab while keeping the highlighted row.
++    pub cycle_tabs_on_tab: bool,
+     pub is_searchable: bool,
+     /// Optional non-text key that can toggle a row while printable keys edit the search query.
+     pub search_toggle_key: Option<KeyBinding>,
+@@ -311,6 +313,7 @@ impl Default for SelectionViewParams {
+             search_items: Vec::new(),
+             tabs: Vec::new(),
+             initial_tab_id: None,
++            cycle_tabs_on_tab: false,
+             is_searchable: false,
+             search_toggle_key: None,
+             search_mode: SearchMode::default(),
+@@ -366,6 +369,7 @@ pub(crate) struct ListSelectionView {
+     search_items: Vec<SelectionItem>,
+     tabs: Vec<SelectionTab>,
+     active_tab_idx: Option<usize>,
++    cycle_tabs_on_tab: bool,
+     state: ScrollState,
+     completion: Option<ViewCompletion>,
+     pub(super) dismiss_after_child_accept: bool,
+@@ -525,6 +529,7 @@ impl ListSelectionView {
+             search_items: params.search_items,
+             tabs: params.tabs,
+             active_tab_idx,
++            cycle_tabs_on_tab: params.cycle_tabs_on_tab,
+             state: ScrollState::new(),
+             completion: None,
+             dismiss_after_child_accept: false,
+@@ -863,6 +868,10 @@ impl ListSelectionView {
+         } else {
+             (active_idx + 1) % len
+         };
++        let selected = self
++            .cycle_tabs_on_tab
++            .then(|| self.selected_actual_idx())
++            .flatten();
+         self.active_tab_idx = Some(next_idx);
+         if self.search_items.is_empty() {
+             self.search_query.clear();
+@@ -870,6 +879,11 @@ impl ListSelectionView {
+         self.rendered_item_count.set(/*val*/ 0);
+         self.state.reset();
+         self.apply_filter();
++        if let Some(selected) = selected
++            && let Some(visible) = self.filtered_indices.iter().position(|&idx| idx == selected)
++        {
++            self.state.selected_idx = Some(visible);
++        }
+         if self.state.selected_idx.is_none() {
+             self.select_first_enabled_row();
+         }
+@@ -1376,6 +1390,11 @@ impl BottomPaneView for ListSelectionView {
+             !self.on_demand_search_active() || !is_plain_text_key_event(key_event);
+
+         match key_event {
++            KeyEvent {
++                code: KeyCode::Tab,
++                modifiers: KeyModifiers::NONE,
++                ..
++            } if self.cycle_tabs_on_tab && self.tabs_enabled() => self.switch_tab(1),
+             _ if self
+                 .search_toggle_key
+                 .is_some_and(|key| key.is_press(key_event))
+@@ -2512,6 +2531,38 @@ mod tests {
+         assert_snapshot!("list_selection_empty_searchable", rendered);
+     }
+
++    #[test]
++    fn tab_switch_keeps_highlight_and_escape_does_not_apply() {
++        let (tx_raw, mut rx) = unbounded_channel::<AppEvent>();
++        let tabs = ["off", "on"]
++            .into_iter()
++            .map(|mode| SelectionTab {
++                id: mode.into(),
++                label: mode.into(),
++                header: Box::new(()),
++                items: ["Low", "Medium"].into_iter().map(|name| SelectionItem {
++                    name: name.into(),
++                    actions: vec![Box::new(|tx| tx.send(AppEvent::LaunchExternalEditor))],
++                    ..Default::default()
++                }).collect(),
++            })
++            .collect();
++        let mut view = new_view(
++            SelectionViewParams {
++                tabs,
++                cycle_tabs_on_tab: true,
++                initial_selected_idx: Some(1),
++                ..Default::default()
++            },
++            AppEventSender::new(tx_raw),
++        );
++        view.handle_key_event(KeyCode::Tab.into());
++        assert_eq!(view.active_tab_id(), Some("on"));
++        assert_eq!(view.selected_actual_idx(), Some(1));
++        view.handle_key_event(KeyCode::Esc.into());
++        assert!(rx.try_recv().is_err());
++    }
++
+     #[test]
+     fn paste_appends_to_search_query_and_filters_items() {
+         let (tx_raw, _rx) = unbounded_channel::<AppEvent>();
 diff --git a/codex-rs/tui/src/bottom_pane/mod.rs b/codex-rs/tui/src/bottom_pane/mod.rs
-index 8d5fcd8..da581ee 100644
+index 8d5fcd8..29ff6ff 100644
 --- a/codex-rs/tui/src/bottom_pane/mod.rs
 +++ b/codex-rs/tui/src/bottom_pane/mod.rs
-@@ -4473,6 +4473,24 @@ mod tests {
+@@ -4473,6 +4473,31 @@ mod tests {
          );
      }
 
 +    #[test]
-+    fn workflow_lane_escape_returns_to_prompt_without_interrupting() {
++    fn workflow_lane_can_open_or_return_without_interrupting() {
 +        let (tx, mut rx) = unbounded_channel::<AppEvent>();
 +        let mut pane = test_pane(AppEventSender::new(tx));
 +        pane.set_task_running(true);
@@ -635,6 +1179,13 @@ index 8d5fcd8..da581ee 100644
 +        pane.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
 +        assert!(!pane.no_modal_or_popup_active());
 +        pane.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
++        assert!(pane.no_modal_or_popup_active());
++        pane.handle_key_event(KeyCode::Down.into());
++        assert!(matches!(
++            pane.handle_key_event(KeyCode::Enter.into()),
++            InputResult::CommandWithArgs(crate::slash_command::SlashCommand::Workflows, args, _)
++                if args == "lane"
++        ));
 +        assert!(pane.no_modal_or_popup_active());
 +        assert!(rx.try_recv().is_err());
 +    }
@@ -704,122 +1255,180 @@ index be42dc4..04d3460 100644
                  let plain_style =
                      (focus == StatusLineFocus::Unfocused).then(|| Style::reset().dim());
                  with_syntax_theme(|theme| extension.render(area, theme, buf, plain_style));
+diff --git a/codex-rs/tui/src/chatwidget/input_submission.rs b/codex-rs/tui/src/chatwidget/input_submission.rs
+index a6a0fba..0d1278e 100644
+--- a/codex-rs/tui/src/chatwidget/input_submission.rs
++++ b/codex-rs/tui/src/chatwidget/input_submission.rs
+@@ -496,7 +496,20 @@ impl ChatWidget {
+             }
+         }
+
+-        let effective_mode = self.effective_collaboration_mode();
++        let mut effective_mode = self.effective_collaboration_mode();
++        // Only the managed default opts into role routing. Respect explicit model choices.
++        if std::env::var_os("CODEX_ULTRA_AUTO_ROUTE").is_some()
++            && effective_mode.model() == "gpt-6.2-sol"
++            && !self.turn_lifecycle.agent_turn_running
++        {
++            let first = text.trim_start().to_ascii_lowercase();
++            let decision = ["plan ", "plan\n", "plan:", "decide ", "choose between ",
++                "make a plan ", "create a plan ", "design a plan "]
++                .iter().any(|prefix| first.starts_with(*prefix));
++            if effective_mode.mode == ModeKind::Plan || decision {
++                effective_mode.settings.model = "gpt-6.3-astra".to_string();
++            }
++        }
+         let error = if effective_mode.model().trim().is_empty() {
+             Some("Thread model is unavailable. Wait for the thread to finish syncing or choose a model before sending input.".to_string())
+         } else {
 diff --git a/codex-rs/tui/src/chatwidget/model_popups.rs b/codex-rs/tui/src/chatwidget/model_popups.rs
-index e8b5e3c..37392e0 100644
+index e8b5e3c..f759d9c 100644
 --- a/codex-rs/tui/src/chatwidget/model_popups.rs
 +++ b/codex-rs/tui/src/chatwidget/model_popups.rs
-@@ -792,3 +792,109 @@ impl ChatWidget {
+@@ -792,3 +792,141 @@ impl ChatWidget {
          ))
      }
  }
 +
-+// Keep the selection and persistence semantics of /model, including Plan mode,
-+// advanced effort warnings and session-only model changes. The external picker
-+// can return only an index into this thread's original choices.
 +impl ChatWidget {
-+    pub(super) fn open_ultracode_effort(&mut self) -> std::io::Result<()> {
-+        let pane = std::env::var("TMUX_PANE").map_err(std::io::Error::other)?;
-+        let runtime = std::env::var("CODEX_ULTRA_RUNTIME").map_err(std::io::Error::other)?;
-+        let reply = tempfile::Builder::new()
-+            .prefix("picker-")
-+            .tempfile_in(runtime)?;
++    pub(super) fn request_ultracode(&mut self, action: crate::app_event::UltracodeAction) {
++        let Some(thread_id) = self.thread_id() else {
++            self.add_error_message("Wait for a chat to open, then retry the Ultracode command.".into());
++            return;
++        };
++        self.app_event_tx.send(AppEvent::Ultracode { thread_id, action });
++    }
++
++    pub(crate) fn open_ultracode_effort(&mut self, thread_id: ThreadId, enabled: bool) {
++        use crate::app_event::UltracodeAction;
++        use crate::bottom_pane::SelectionSecondaryAction;
++        use crate::bottom_pane::SelectionTab;
++
++        if let Some(message) = self.model_picker_unavailable() {
++            self.add_error_message(message);
++            return;
++        }
 +        let model = self.current_model().to_string();
 +        let preset = self
 +            .model_catalog
 +            .try_list_models()
 +            .ok()
-+            .and_then(|models| models.into_iter().find(|m| m.model == model))
-+            .ok_or_else(|| {
-+                std::io::Error::other("Model list is loading. Retry /effort or open /model.")
-+            })?;
++            .and_then(|models| models.into_iter().find(|preset| preset.model == model));
++        let Some(preset) = preset else {
++            self.add_error_message("The active model's supported reasoning levels are unavailable. Retry /effort after the catalog loads or check /model.".into());
++            return;
++        };
 +        let current = self
 +            .current_reasoning_effort()
 +            .unwrap_or_else(|| preset.default_reasoning_effort.clone());
 +        let mut choices = preset
 +            .supported_reasoning_efforts
 +            .iter()
-+            .map(|item| item.effort.clone())
++            .map(|entry| entry.effort.clone())
 +            .collect::<Vec<_>>();
 +        if choices.is_empty() {
 +            choices.push(preset.default_reasoning_effort.clone());
 +        }
 +        choices.sort_by_key(Self::is_advanced_reasoning_effort);
-+        let levels = choices
-+            .iter()
-+            .map(|effort| {
-+                serde_json::json!({
-+                    "id": effort.to_string(), "label": Self::reasoning_effort_label(effort)
-+                })
-+            })
-+            .collect::<Vec<_>>();
-+        let picker = serde_json::json!({
-+            "model": preset.display_name, "current": current.to_string(),
-+            "levels": levels, "reply": reply.path()
-+        });
-+        let actions = choices
-+            .into_iter()
-+            .map(|effort| {
-+                let session = self.select_session_model_action(model.clone(), Some(effort.clone()));
-+                let defaults = self.model_selection_actions(model.clone(), Some(effort));
-+                (session, defaults)
-+            })
-+            .collect::<Vec<_>>();
-+        let tx = self.app_event_tx.clone();
-+        let mut child = std::process::Command::new("tmux")
-+            .args([
-+                "display-popup",
-+                "-B",
-+                "-E",
-+                "-t",
-+                &pane,
-+                "-w",
-+                "100%",
-+                "-h",
-+                "12",
-+                "-y",
-+                "100%",
-+                "-d",
-+                "#{CODEX_ULTRA_PROJECT}",
-+                "-e",
-+            ])
-+            .arg(format!("CODEX_ULTRA_PICKER={picker}"))
-+            .arg("-e")
-+            .arg(format!("CODEX_THREAD_ID={}", self.thread_id.map(|id| id.to_string()).unwrap_or_default()))
-+            .args(["--", "codex-workflow", "effort"])
-+            .stdin(std::process::Stdio::null())
-+            .stdout(std::process::Stdio::null())
-+            .stderr(std::process::Stdio::null())
-+            .spawn()?;
-+        std::thread::spawn(move || {
-+            if !child.wait().is_ok_and(|status| status.success()) {
-+                return;
-+            }
-+            let Ok(value) = std::fs::read_to_string(reply.path()) else {
-+                return;
-+            };
-+            let Some((scope, index)) = value.trim().split_once(':') else {
-+                return;
-+            };
-+            let Some((session, defaults)) =
-+                index.parse::<usize>().ok().and_then(|i| actions.get(i))
-+            else {
-+                return;
-+            };
-+            match scope {
-+                "session" => session(&tx),
-+                "default" => {
-+                    for action in defaults {
-+                        action(&tx);
-+                    }
++        let session_only =
++            self.provider_requires_session_selection() || model == LUNA_RESERVE_MODEL;
++        let tabs = [false, true].into_iter().map(|mode| {
++            let label = if mode { "Ultracode on" } else { "Ultracode off" };
++            let items = choices.iter().map(|effort| {
++                let selection = |session_only| -> SelectionAction {
++                    let model = model.clone();
++                    let effort = effort.clone();
++                    Box::new(move |tx| {
++                        tx.send(AppEvent::Ultracode {
++                            thread_id,
++                            action: UltracodeAction::SaveEffort {
++                                model: model.clone(),
++                                effort: effort.clone(),
++                                session_only,
++                                mode: (mode != enabled).then_some(mode),
++                            },
++                        });
++                    })
++                };
++                SelectionItem {
++                    name: Self::reasoning_effort_label(effort),
++                    description: preset.supported_reasoning_efforts.iter()
++                        .find(|entry| &entry.effort == effort)
++                        .map(|entry| entry.description.to_string())
++                        .filter(|description| !description.is_empty()),
++                    is_current: *effort == current,
++                    actions: vec![selection(session_only)],
++                    secondary_action: (!session_only).then(|| SelectionSecondaryAction {
++                        key: key_hint::plain(KeyCode::Char('s')),
++                        footer_hint: "Tab toggle Ultracode · Enter save default · s session only · Esc cancel"
++                            .into(),
++                        action: selection(true),
++                    }),
++                    dismiss_on_select: true,
++                    require_explicit_confirmation: Self::is_advanced_reasoning_effort(effort),
++                    ..Default::default()
 +                }
-+                _ => {}
++            }).collect();
++            SelectionTab {
++                id: mode.to_string(),
++                label: label.into(),
++                header: Box::new(()),
++                items,
 +            }
++        }).collect();
++
++        self.bottom_pane.show_selection_view(SelectionViewParams {
++            view_id: Some(MODEL_OPTIONS_VIEW_ID),
++            title: Some(format!("Reasoning level for {}", preset.display_name)),
++            tabs,
++            initial_tab_id: Some(enabled.to_string()),
++            initial_selected_idx: choices.iter().position(|choice| *choice == current),
++            cycle_tabs_on_tab: true,
++            footer_hint: Some("Tab toggle Ultracode · Enter save for this session · Esc cancel".into()),
++            ..SelectionViewParams::picker()
 +        });
-+        Ok(())
++        self.request_redraw();
++    }
++
++    pub(crate) fn save_ultracode_effort(
++        &self,
++        model: String,
++        effort: ReasoningEffortConfig,
++        session_only: bool,
++    ) {
++        if model == LUNA_RESERVE_MODEL {
++            for action in self.model_selection_actions(model, Some(effort)) {
++                action(&self.app_event_tx);
++            }
++        } else if session_only || self.provider_requires_session_selection() {
++            self.select_session_model_action(model, Some(effort))(&self.app_event_tx);
++        } else {
++            let warning = self.ultra_reasoning_concurrency_warning(&effort);
++            let sparkle_thread = self.sparkle_thread_for_picker_action(&model);
++            let scoped = self.scope_model_picker_event();
++            if self.active_mode_kind() == ModeKind::Plan {
++                self.app_event_tx.send(scoped(AppEvent::UpdatePlanModeReasoningEffort(
++                    Some(effort.clone()),
++                )));
++                self.app_event_tx.send(scoped(AppEvent::PersistPlanModeReasoningEffort(
++                    Some(effort),
++                )));
++            } else {
++                self.app_event_tx.send(scoped(
++                    AstraModelPickerAction::ApplyModelSelection { effort: Some(effort) }
++                        .into_picker_event(sparkle_thread, model),
++                ));
++            }
++            if let Some(warning) = warning {
++                self.app_event_tx.send(scoped(AppEvent::InsertHistoryCell(Box::new(
++                    history_cell::new_warning_event(warning),
++                ))));
++            }
++        }
 +    }
 +}
 diff --git a/codex-rs/tui/src/chatwidget/slash_dispatch.rs b/codex-rs/tui/src/chatwidget/slash_dispatch.rs
-index 37b7a6b..7877954 100644
+index 37b7a6b..b23db5f 100644
 --- a/codex-rs/tui/src/chatwidget/slash_dispatch.rs
 +++ b/codex-rs/tui/src/chatwidget/slash_dispatch.rs
 @@ -119,6 +119,12 @@ impl ChatWidget {
@@ -827,68 +1436,43 @@ index 37b7a6b..7877954 100644
          text_elements: Vec<TextElement>,
      ) {
 +        if cmd == SlashCommand::Workflows && args == "lane" {
-+            if let Err(err) = open_ultracode_panel(self.thread_id, true) {
-+                self.add_error_message(format!("Could not open workflow: {err}"));
++            if self.ensure_slash_command_allowed_in_side_conversation(cmd) {
++                self.request_ultracode(crate::app_event::UltracodeAction::Dashboard { lane: true });
 +            }
 +            return;
 +        }
          self.dispatch_command_with_args(cmd, args, text_elements);
          self.bottom_pane.record_pending_slash_command_history();
      }
-@@ -581,6 +587,16 @@ impl ChatWidget {
+@@ -581,6 +587,12 @@ impl ChatWidget {
                      // Not supported; on non-Windows this command should never be reachable.
                  }
              }
 +            SlashCommand::Effort => {
-+                if let Err(err) = self.open_ultracode_effort() {
-+                    self.add_error_message(format!("Could not open /effort: {err}"));
-+                }
++                self.request_ultracode(crate::app_event::UltracodeAction::Effort);
 +            }
 +            SlashCommand::Workflows => {
-+                if let Err(err) = open_ultracode_panel(self.thread_id, false) {
-+                    self.add_error_message(format!("Could not open /{}: {err}", cmd.command()));
-+                }
++                self.request_ultracode(crate::app_event::UltracodeAction::Dashboard { lane: false });
 +            }
              SlashCommand::Experimental => {
                  self.open_experimental_popup();
              }
-@@ -1511,6 +1527,8 @@ impl ChatWidget {
+@@ -1470,6 +1482,7 @@ impl ChatWidget {
+             | SlashCommand::Rename
+             | SlashCommand::Voice
+             | SlashCommand::Recap
++            | SlashCommand::Effort
+             | SlashCommand::TestApproval => QueueDrain::Continue,
+             SlashCommand::Cd => match self.thread_id {
+                 Some(thread_id) if self.can_change_working_directory(thread_id) => QueueDrain::Stop,
+@@ -1511,6 +1524,7 @@ impl ChatWidget {
              | SlashCommand::MultiAgents
              | SlashCommand::Permissions
              | SlashCommand::ElevateSandbox
-+            | SlashCommand::Effort
 +            | SlashCommand::Workflows
              | SlashCommand::Experimental
              | SlashCommand::AutoReview
              | SlashCommand::Memories
-@@ -1559,3 +1577,27 @@ impl ChatWidget {
-         false
-     }
- }
-+
-+// Completion-menu dispatch has no literal slash line for tmux to intercept.
-+// Use the launcher's existing local panels, never submit a model prompt.
-+fn open_ultracode_panel(thread: Option<codex_protocol::ThreadId>, lane: bool) -> std::io::Result<()> {
-+    let thread = thread.ok_or_else(|| std::io::Error::other("No active thread"))?;
-+    let view = if lane { "lane" } else { "list" };
-+    let pane = std::env::var("TMUX_PANE").map_err(std::io::Error::other)?;
-+    let mut panel = std::process::Command::new("tmux");
-+    panel.args([
-+        "run-shell",
-+        "-t",
-+        &pane,
-+        &format!(r##"/bin/bash "$CODEX_ULTRA_RUNTIME/dock" "#{{window_id}}" "{thread}" {view}"##),
-+    ]);
-+    let mut child = panel
-+        .stdin(std::process::Stdio::null())
-+        .stdout(std::process::Stdio::null())
-+        .stderr(std::process::Stdio::null())
-+        .spawn()?;
-+    std::thread::spawn(move || {
-+        let _ = child.wait();
-+    });
-+    Ok(())
-+}
 diff --git a/codex-rs/tui/src/chatwidget/snapshots/codex_tui__chatwidget__tests__app_server_sub_agent_activity_renders_once.snap b/codex-rs/tui/src/chatwidget/snapshots/codex_tui__chatwidget__tests__app_server_sub_agent_activity_renders_once.snap
 index f364105..be15603 100644
 --- a/codex-rs/tui/src/chatwidget/snapshots/codex_tui__chatwidget__tests__app_server_sub_agent_activity_renders_once.snap
@@ -1162,7 +1746,7 @@ index 3ae73e2..f030ca6 100644
  }
 
 diff --git a/codex-rs/tui/src/slash_command.rs b/codex-rs/tui/src/slash_command.rs
-index 9e5a83f..8678558 100644
+index 9e5a83f..08441b6 100644
 --- a/codex-rs/tui/src/slash_command.rs
 +++ b/codex-rs/tui/src/slash_command.rs
 @@ -13,6 +13,8 @@ pub enum SlashCommand {
@@ -1178,12 +1762,36 @@ index 9e5a83f..8678558 100644
              SlashCommand::Keymap => "remap TUI shortcuts",
              SlashCommand::Vim => "toggle Vim mode for the composer",
              SlashCommand::ElevateSandbox => "set up elevated agent sandbox",
-+            SlashCommand::Effort => "adjust workflow effort and toggle Ultracode",
++            SlashCommand::Effort => "choose reasoning effort and toggle Ultracode",
 +            SlashCommand::Workflows => "inspect dynamic workflows and their agents",
              SlashCommand::Experimental => "toggle experimental features",
              SlashCommand::AutoReview => "approve one retry of a recent auto-review denial",
              SlashCommand::Memories => "configure memory use and generation",
-@@ -296,6 +300,8 @@ impl SlashCommand {
+@@ -240,7 +244,14 @@ impl SlashCommand {
+     pub(crate) fn available_when_disconnected(self) -> bool {
+         matches!(
+             self,
+-            Self::Warnings | Self::Config | Self::Rc | Self::Feedback | Self::Quit | Self::Exit
++            Self::Warnings
++                | Self::Config
++                | Self::Rc
++                | Self::Feedback
++                | Self::Effort
++                | Self::Workflows
++                | Self::Quit
++                | Self::Exit
+         )
+     }
+
+@@ -249,6 +260,7 @@ impl SlashCommand {
+         matches!(
+             self,
+             SlashCommand::New
++                | SlashCommand::Workflows
+                 | SlashCommand::Clear
+                 | SlashCommand::Resume
+                 | SlashCommand::Dot
+@@ -296,6 +308,8 @@ impl SlashCommand {
              | SlashCommand::Permissions
              | SlashCommand::Keymap
              | SlashCommand::Vim
@@ -1192,17 +1800,6 @@ index 9e5a83f..8678558 100644
              | SlashCommand::Experimental
              | SlashCommand::Memories
              | SlashCommand::Copy
-@@ -340,6 +346,10 @@ impl SlashCommand {
-
-     fn is_visible(self) -> bool {
-         match self {
-+            SlashCommand::Effort | SlashCommand::Workflows => {
-+                std::env::var_os("CODEX_ULTRA_RUNTIME").is_some()
-+                    && std::env::var_os("TMUX_PANE").is_some()
-+            }
-             SlashCommand::Copy => !cfg!(target_os = "android"),
-             SlashCommand::App => cfg!(any(target_os = "macos", target_os = "windows")),
-             SlashCommand::Voice => true,
 diff --git a/codex-rs/tui/src/thread_transcript/other_items_tests.rs b/codex-rs/tui/src/thread_transcript/other_items_tests.rs
 index 3faa7d4..5363e33 100644
 --- a/codex-rs/tui/src/thread_transcript/other_items_tests.rs
@@ -1236,3 +1833,64 @@ index 6227bc0..5706374 100644
 -^^^^
 +out · started
 +^^^
+diff --git a/codex-rs/tui/src/tui.rs b/codex-rs/tui/src/tui.rs
+index 72d7e01..9d3a411 100644
+--- a/codex-rs/tui/src/tui.rs
++++ b/codex-rs/tui/src/tui.rs
+@@ -343,6 +343,8 @@ pub(crate) enum TerminalHandoff {
+     KeepScreen,
+     /// Restore the screen and discard trailing picker input before returning to the draft.
+     Picker,
++    /// A fullscreen VT child owns the screen and input until it exits.
++    Workflow,
+ }
+
+ fn restore_common(
+@@ -360,7 +362,10 @@ fn restore_common(
+             let _ = execute!(stdout(), keyboard_modes::DisableModifyOtherKeys);
+             result
+         }
+-        TerminalHandoff::Restore | TerminalHandoff::KeepScreen | TerminalHandoff::Picker => {
++        TerminalHandoff::Restore
++        | TerminalHandoff::KeepScreen
++        | TerminalHandoff::Picker
++        | TerminalHandoff::Workflow => {
+             ALTERNATE_SCREEN.restore(&mut stdout(), keyboard_restore)
+         }
+     };
+@@ -1268,7 +1273,7 @@ impl Tui {
+         if let Some(resume) = &mut self.terminal_resume {
+             resume.invalidate();
+         }
+-        if matches!(handoff, TerminalHandoff::Picker) {
++        if matches!(handoff, TerminalHandoff::Picker | TerminalHandoff::Workflow) {
+             // Re-enabling Windows input reporting can queue a second Enter.
+             // Drain after the mode replies, while the draft still owns no input.
+             self.discard_pending_input_before_interactive_screen()?;
+diff --git a/codex-rs/tui/src/tui/windows_console.rs b/codex-rs/tui/src/tui/windows_console.rs
+index a1752dc..efe588c 100644
+--- a/codex-rs/tui/src/tui/windows_console.rs
++++ b/codex-rs/tui/src/tui/windows_console.rs
+@@ -203,7 +203,9 @@ pub(super) fn restore_input_mode(handoff: Option<super::TerminalHandoff>) -> std
+     if let Reporting::Framed(saved) | Reporting::Suspended(saved) = original.reporting {
+         if let Some(handoff) = handoff {
+             set_reporting(match handoff {
+-                super::TerminalHandoff::KeepScreen => Win32InputMode::Disabled,
++                super::TerminalHandoff::KeepScreen | super::TerminalHandoff::Workflow => {
++                    Win32InputMode::Disabled
++                }
+                 super::TerminalHandoff::Picker | super::TerminalHandoff::Restore => saved,
+             })?;
+             original.reporting = Reporting::Suspended(saved);
+@@ -245,7 +247,10 @@ pub(super) fn prepare_input_handoff(handoff: super::TerminalHandoff) -> std::io:
+             "terminal input is incomplete; finish the paste before opening the editor",
+         ));
+     }
+-    if matches!(handoff, super::TerminalHandoff::KeepScreen) {
++    if matches!(
++        handoff,
++        super::TerminalHandoff::KeepScreen | super::TerminalHandoff::Workflow
++    ) {
+         // An Enter decoded alongside Ctrl+G survives FlushConsoleInputBuffer.
+         // Discard it only after the editor handoff succeeds.
+         crossterm::event::discard_buffered_input()?;
