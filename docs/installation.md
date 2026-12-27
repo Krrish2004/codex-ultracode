@@ -5,10 +5,10 @@
 Install Node.js 22.13 or later with npm, then run this command in PowerShell, Command Prompt, or a Unix shell.
 
 ```sh
-npx -y --allow-remote=root https://codeload.github.com/Krrish2004/codex-ultracode/tar.gz/main setup
+npx -y codex-ultracode@latest setup
 ```
 
-This command installs the GitHub main branch. npm 12 requires `--allow-remote=root` to fetch the archive. The flag applies only to this command. The public npm release 0.1.0 has the older Linux-only installer.
+Portable setup is available from version 0.1.1. To install directly from the GitHub main branch, use `npx -y --allow-remote=root https://codeload.github.com/Krrish2004/codex-ultracode/tar.gz/main setup`.
 
 The package carries TypeScript and viewer sources plus dependency locks. Setup uses npm to install build dependencies, compiles the CLI and viewer locally, and selects a prebuilt Bun runtime and Codex CLI for your operating system and CPU. It needs registry access. It does not compile Bun or Codex from Rust source. From a source checkout, run `node bin/codex-ultracode.mjs setup` with Node and npm installed.
 
@@ -24,7 +24,7 @@ Portable setup does not install the custom Codex terminal frontend. Windows lack
 
 ## Optional native terminal on x86-64 Ubuntu or Debian
 
-On a fresh installation, use `npx -y --allow-remote=root https://codeload.github.com/Krrish2004/codex-ultracode/tar.gz/main setup --native` for the tmux launcher and native terminal enhancements. Uninstall the portable edition first if switching. Without Node.js, the standalone Linux installer can bootstrap its own runtimes.
+On a fresh installation, use `npx -y codex-ultracode@latest setup --native` for the tmux launcher and native terminal enhancements. Uninstall the portable edition first if switching. Without Node.js, the standalone Linux installer can bootstrap its own runtimes.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Krrish2004/codex-ultracode/main/install.sh | bash
@@ -71,7 +71,7 @@ Conflicting registrations are reported instead of silently replacing a different
 Use the same CODEX_HOME for setup, updates and uninstall. Run
 
 ```sh
-npx -y --allow-remote=root https://codeload.github.com/Krrish2004/codex-ultracode/tar.gz/main uninstall
+npx -y codex-ultracode@latest uninstall
 ```
 
 The portable installer checks its command and skill files before replacing or removing them. Move conflicting files aside and retry. It leaves workflow history and unrelated Codex settings in place. The native installer saves originals under `~/.local/share/codex-ultracode-installer/original` and restores them on removal. Without npm, remove the native edition with `~/.local/share/codex-dynamic-workflows/install.sh --uninstall`.

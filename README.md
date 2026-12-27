@@ -13,14 +13,14 @@
 With **Node.js 22.13+ and npm** on Windows, macOS or Linux (x64 or ARM64), run
 
 ```sh
-npx -y --allow-remote=root https://codeload.github.com/Krrish2004/codex-ultracode/tar.gz/main setup
+npx -y codex-ultracode@latest setup
 ```
 
 Setup builds the CLI and web viewer on your machine, installs the matching Bun runtime, checks a five-agent offline demo, and registers both skills and the MCP server. Open a new Codex chat and use `$ultracode` followed by your task. If you need to sign in, run `codex login`. Terminal commands live in `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows).
 
-Repeat the command to update. Remove the integration with `npx -y --allow-remote=root https://codeload.github.com/Krrish2004/codex-ultracode/tar.gz/main uninstall`. [Installation details and platform limits](docs/installation.md)
+Repeat the command to update. Remove the integration with `npx -y codex-ultracode@latest uninstall`. [Installation details and platform limits](docs/installation.md)
 
-**Optional native terminal integration** on x86-64 Ubuntu or Debian uses `npx -y --allow-remote=root https://codeload.github.com/Krrish2004/codex-ultracode/tar.gz/main setup --native` on a fresh install. The integrated panels, slash commands and keyboard shortcuts shown below require this launcher. Existing native installs keep their launcher when updated.
+**Optional native terminal integration** on x86-64 Ubuntu or Debian uses `npx -y codex-ultracode@latest setup --native` on a fresh install. The integrated panels, slash commands and keyboard shortcuts shown below require this launcher. Existing native installs keep their launcher when updated.
 
 ## Watch the demo
 

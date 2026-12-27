@@ -1,6 +1,6 @@
 {
   "name": "codex-ultracode",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "Run parallel agents, verify results and inspect live workflows inside the Codex terminal.",
   "license": "MIT",
